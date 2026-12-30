@@ -130,14 +130,14 @@ pressButton(1 << 6); // BTN_HOME
 if (ex.web_current_page() !== 0) throw new Error(`Expected PAGE_VCF (0), got ${ex.web_current_page()}`);
 console.log("✓ Home button returned to page 0 (PAGE_VCF)");
 
-// Cycle with EDIT button through all pages up to PAGE_SEQ (page 10)
-for (let p = 1; p <= 10; p++) {
+// Cycle with EDIT button through all pages up to PAGE_SEQ (page 11)
+for (let p = 1; p <= 11; p++) {
   pressButton(1 << 4); // BTN_EDIT tap
   if (ex.web_current_page() !== p) throw new Error(`Expected page ${p}, got ${ex.web_current_page()}`);
   if (ex.web_seq_menu_on() !== 0) throw new Error(`Sequencer options opened unexpectedly on page ${p}`);
   if (ex.web_note_menu_on() !== 0) throw new Error(`Note menu opened unexpectedly on page ${p}`);
 }
-console.log("✓ Stepping with EDIT button arrived cleanly on PAGE_SEQ (page 10) with NO menus open");
+console.log("✓ Stepping with EDIT button arrived cleanly on PAGE_SEQ (page 11) with NO menus open");
 
 // Pressing EDIT on PAGE_SEQ must loop back to page 1 (PAGE_VCF = 0)
 pressButton(1 << 4); // BTN_EDIT tap on PAGE_SEQ
@@ -146,7 +146,7 @@ console.log("✓ Pressing EDIT on PAGE_SEQ looped back to page 1 (PAGE_VCF)");
 
 // Jump to PAGE_SEQ with BTN_SEQ (bit 9)
 pressButton(1 << 9);
-if (ex.web_current_page() !== 10) throw new Error(`Expected PAGE_SEQ (10), got ${ex.web_current_page()}`);
+if (ex.web_current_page() !== 11) throw new Error(`Expected PAGE_SEQ (11), got ${ex.web_current_page()}`);
 if (ex.web_seq_menu_on() !== 0 || ex.web_note_menu_on() !== 0) throw new Error("Expected menus closed upon jumping to PAGE_SEQ");
 
 // While on PAGE_SEQ, 1st press of BTN_SEQ opens Step Note Options
@@ -165,7 +165,7 @@ console.log("✓ Pressing BTN_SEQ in Note Options advanced to Global Seq Options
 
 // 3rd press of BTN_SEQ returns to Piano Roll
 pressButton(1 << 9);
-if (ex.web_current_page() !== 10 || ex.web_note_menu_on() !== 0 || ex.web_seq_menu_on() !== 0) {
+if (ex.web_current_page() !== 11 || ex.web_note_menu_on() !== 0 || ex.web_seq_menu_on() !== 0) {
   throw new Error(`Expected Piano Roll (note=0, seq=0), got note=${ex.web_note_menu_on()}, seq=${ex.web_seq_menu_on()}`);
 }
 console.log("✓ Pressing BTN_SEQ in Seq Options returned to Piano Roll");
@@ -257,6 +257,114 @@ if (ex.web_step_time(2) !== 0 || ex.web_step_n(2) !== 0) {
   throw new Error(`Step 2 tie was not cleared: time=${ex.web_step_time(2)}, n=${ex.web_step_n(2)}`);
 }
 console.log("✓ Removing note on step 0 automatically removed all associated ties on steps 1 and 2");
+
+// Regression: hot 6-voice chord through Chorus I + maxed Dimension D must not hard-clip.
+// (Dimension D width boost used to clamp at int16 full scale, producing intermittent clipping.)
+console.log("Testing Dimension D headroom with a hot polyphonic chord...");
+const cc = (n, v) => ex.web_midi(0xB0, n, v);
+cc(12, 64);    // HPF flat
+cc(11, 127);   // VCA level max
+cc(74, 120);   // VCF cutoff
+cc(71, 10);    // resonance
+cc(76, 40);    // env mod
+cc(73, 0); cc(75, 90); cc(70, 120); cc(72, 40); // ADSR
+cc(91, 127); cc(92, 127); cc(94, 127); cc(9, 127); // pulse/saw/sub
+cc(93, 32);    // Chorus I (wide antiphase)
+cc(83, 0); cc(84, 0); // tape off
+cc(24, 127); cc(25, 127); cc(26, 127); cc(27, 127); // Dimension mode 4, max mix/width/color
+cc(20, 0);     // reverb off
+for (let b = 0; b < 200; b++) ex.web_render(128); // let CCs land
+const chord = [36, 43, 48, 55, 60, 64];
+for (const n of chord) ex.web_midi(0x90, n, 127);
+let dimPeak = 0, dimClip = 0;
+for (let b = 0; b < 300; b++) {
+  ex.web_render(128);
+  const l = new Float32Array(ex.memory.buffer, ex.web_out_l(), 128);
+  const r = new Float32Array(ex.memory.buffer, ex.web_out_r(), 128);
+  for (let i = 0; i < 128; i++) {
+    for (const v of [l[i], r[i]]) {
+      const a = Math.abs(v);
+      if (a > dimPeak) dimPeak = a;
+      if (a >= 0.9999) dimClip++;
+    }
+  }
+}
+for (const n of chord) ex.web_midi(0x80, n, 0);
+if (dimClip !== 0) throw new Error(`Dimension D hard-clipped ${dimClip} samples (peak=${dimPeak.toFixed(4)})`);
+if (dimPeak > 0.99) throw new Error(`Dimension D output exceeded soft-limiter ceiling: peak=${dimPeak.toFixed(4)}`);
+console.log(`✓ Dimension D stayed below full scale: peak = ${dimPeak.toFixed(4)}, clipped samples = 0`);
+
+// Regression: with Chorus OFF the 17.5 kHz line-driver stage could overshoot the
+// already-limited dry signal by ~12% on hot low-note unison, hard-clipping at the
+// platform output. Limit again after the analog stage.
+console.log("Testing Chorus OFF dry-path headroom with hot low unison...");
+ex.web_midi(0xB0, 123, 0); // all notes off
+for (let b = 0; b < 800; b++) ex.web_render(128);
+cc(11, 127); cc(12, 0); cc(74, 127); cc(71, 0); cc(76, 0); // max VCA, bass boost
+cc(73, 0); cc(75, 90); cc(70, 127); cc(72, 0);
+cc(91, 127); cc(92, 127); cc(94, 127); cc(9, 127); cc(13, 0); cc(95, 0);
+cc(68, 0);     // MONO unison (all six voices on one note)
+cc(93, 0);     // Chorus OFF
+cc(83, 0); cc(84, 0); cc(24, 0); cc(20, 0); // tape/dimension/reverb off
+for (let b = 0; b < 200; b++) ex.web_render(128);
+ex.web_midi(0x90, 12, 127);
+let dryPeak = 0, dryClip = 0;
+for (let b = 0; b < 200; b++) {
+  ex.web_render(128);
+  const l = new Float32Array(ex.memory.buffer, ex.web_out_l(), 128);
+  const r = new Float32Array(ex.memory.buffer, ex.web_out_r(), 128);
+  for (let i = 0; i < 128; i++) {
+    for (const v of [l[i], r[i]]) {
+      const a = Math.abs(v);
+      if (a > dryPeak) dryPeak = a;
+      if (a >= 0.9999) dryClip++;
+    }
+  }
+}
+ex.web_midi(0x80, 12, 0);
+if (dryClip !== 0) throw new Error(`Chorus OFF dry path hard-clipped ${dryClip} samples (peak=${dryPeak.toFixed(4)})`);
+if (dryPeak > 0.99) throw new Error(`Chorus OFF dry path exceeded limiter ceiling: peak=${dryPeak.toFixed(4)}`);
+console.log(`✓ Chorus OFF dry path stayed below full scale: peak = ${dryPeak.toFixed(4)}, clipped samples = 0`);
+
+// Regression: POLY I used to allocate a fresh voice for every repeated note-on
+// while the previous copy was still gated. Six copies stacked, and one note-off
+// released only one of them, leaving the rest sounding ("accumulation").
+console.log("Testing POLY I repeated-note allocation (no voice stacking)...");
+ex.web_midi(0xB0, 123, 0);
+for (let b = 0; b < 800; b++) ex.web_render(128);
+cc(68, 42);    // POLY I
+cc(72, 0);     // fast release so a released voice goes silent quickly
+cc(11, 127); cc(93, 0); cc(83, 0); cc(84, 0); cc(24, 0); cc(20, 0);
+for (let b = 0; b < 200; b++) ex.web_render(128);
+let stackPeak = 0;
+for (let k = 0; k < 6; k++) {
+  ex.web_midi(0x90, 12, 127); // repeat without note-off
+  for (let b = 0; b < 40; b++) {
+    ex.web_render(128);
+    const l = new Float32Array(ex.memory.buffer, ex.web_out_l(), 128);
+    const r = new Float32Array(ex.memory.buffer, ex.web_out_r(), 128);
+    for (let i = 0; i < 128; i++) {
+      const a = Math.max(Math.abs(l[i]), Math.abs(r[i]));
+      if (a > stackPeak) stackPeak = a;
+    }
+  }
+}
+ex.web_midi(0x80, 12, 0); // one note-off must release the one sounding voice
+for (let b = 0; b < 100; b++) ex.web_render(128); // let the fast release finish
+let stackTail = 0;
+for (let b = 0; b < 200; b++) {
+  ex.web_render(128);
+  const l = new Float32Array(ex.memory.buffer, ex.web_out_l(), 128);
+  const r = new Float32Array(ex.memory.buffer, ex.web_out_r(), 128);
+  for (let i = 0; i < 128; i++) {
+    const a = Math.max(Math.abs(l[i]), Math.abs(r[i]));
+    if (a > stackTail) stackTail = a;
+  }
+}
+if (stackTail > stackPeak * 0.2) {
+  throw new Error(`POLY I left voices gated after one note-off (held peak=${stackPeak.toFixed(4)}, tail=${stackTail.toFixed(4)})`);
+}
+console.log(`✓ POLY I repeated note released cleanly: held peak = ${stackPeak.toFixed(4)}, tail = ${stackTail.toFixed(4)}`);
 
 console.log("\n=========================================");
 console.log(" ALL FM-106 WEB SIMULATOR TESTS PASSED! ");

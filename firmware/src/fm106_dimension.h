@@ -130,12 +130,19 @@ static inline void fm106_dimension_run(fm106_dimension_t *d, int32_t *out, uint3
 
         /* Stereo expansion:
          * Left  = In_L + SpatialSide * Mix
-         * Right = In_R - SpatialSide * Mix */
+         * Right = In_R - SpatialSide * Mix
+         *
+         * Width scaling can push a hot, already-wide chorus/tape signal past
+         * full scale. Hard-clamping there produces the intermittent digital
+         * clipping this effect used to exhibit at high WIDTH/MIX settings.
+         * Use the same rational analog soft limiter as the chorus instead:
+         * transparent below -2.5 dBFS, smooth compression above, never a
+         * hard wrap or clamp. */
         float y_l = (float)in_l + spatial_side * mix;
         float y_r = (float)in_r - spatial_side * mix;
 
-        out[2u * i]      = (int32_t)(y_l > 32767.0f ? 32767.0f : (y_l < -32768.0f ? -32768.0f : y_l));
-        out[2u * i + 1u] = (int32_t)(y_r > 32767.0f ? 32767.0f : (y_r < -32768.0f ? -32768.0f : y_r));
+        out[2u * i]      = fm106_soft_limit_f32(y_l);
+        out[2u * i + 1u] = fm106_soft_limit_f32(y_r);
 
         wr = (wr + 1u) & FM106_DIM_BUF_MASK;
     }

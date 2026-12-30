@@ -88,6 +88,7 @@ typedef struct {
     uint8_t  seq_rch_n;    /* ratchet: total hits (0 = plain step) */
     uint8_t  seq_rch_vel;  /* ratchet: refire velocity */
     uint32_t seq_rch_period; /* ratchet: samples per hit */
+    uint32_t seq_rch_timer;  /* ratchet: remaining frames until next hit */
     int32_t  rng;          /* xorshift32 for probability */
 
     /* --- seq → main-loop MIDI-out queue (single-producer audio worker,
@@ -166,15 +167,18 @@ static int fm106_seq_plan(fm106_seq_t *s, uint16_t idx,
 {
     fm106_step_t *st = &s->step[idx % (s->slen ? s->slen : 1u)];
     uint32_t period = fm106_seq_div_samples(s, s->sdiv);
+    uint32_t step_len = fm106_seq_step_samples(s, period, idx);
     uint32_t gate = fm106_step_gate(st)
-        ? period * fm106_step_gate(st) / 255u
-        : period * (uint32_t)s->sgate / 128u;
+        ? (step_len * fm106_step_gate(st) / 255u)
+        : (step_len * (uint32_t)s->sgate / 128u);
+    if (!gate) gate = 1u;
     uint16_t chance = fm106_step_chance(st);
 
     if (chance < 100u && (fm106_seq_rand(s) % 100u) >= chance)
         return -1; /* failed roll: rest */
     if (st->time == FM106_ST_TIE) {
-        *out_gate = fm106_step_gate(st) ? gate : gate + period / 2u;
+        uint32_t tie_gate = fm106_step_gate(st) ? gate : (gate + step_len / 2u);
+        *out_gate = tie_gate ? tie_gate : 1u;
         return -2; /* TIE: extend gate only (caller keeps sounding) */
     }
     if (st->time == FM106_ST_REST || !st->n)
@@ -192,6 +196,7 @@ static inline void fm106_seq_start(fm106_seq_t *s)
     s->seq_idx = (uint16_t)(s->slen ? s->slen - 1u : 0u);
     s->seq_pos = 0x7FFFFFFFu; /* sentinel: step 0 fires on first block */
     s->seq_n = 0; s->seq_hold = 0; s->seq_off = 0;
+    s->seq_rch = 0; s->seq_rch_n = 0; s->seq_rch_timer = 0; s->seq_rch_period = 0;
     s->msg_tail = s->msg_head; /* drop stale queued MIDI-out events */
     s->playing = 1;
 }
@@ -353,7 +358,7 @@ static uint32_t fm106_midi_clock_advance(fm106_seq_t *s, uint32_t elapsed)
 static inline void fm106_seq_init(fm106_seq_t *s)
 {
     for (uint32_t i = 0; i < sizeof(*s); i++) ((uint8_t *)s)[i] = 0;
-    s->bpm = 120; s->sdiv = 3; s->slen = 16; s->sgate = 128; s->swing = 0;
+    s->bpm = 120; s->sdiv = 2; s->slen = 16; s->sgate = 128; s->swing = 0;
     s->rng = (int32_t)0x9E3779B9u;
     s->playing = 0;
 }

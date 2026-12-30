@@ -308,17 +308,6 @@ static void fm106_load_preset(fm106_engine_t *e, uint32_t idx)
     fm106_reverb_apply_preset(&e->reverb, p);
     fm106_dimension_apply_preset(&e->dimension, p);
 
-    /* SEQ track params */
-    e->seq.bpm    = p->p[40] < 40 ? 120 : (p->p[40] > 240 ? 240 : p->p[40]);
-    e->seq.sdiv   = p->p[41] > 9 ? 3 : p->p[41];
-    e->seq.slen   = (uint16_t)(p->p[42] | ((uint16_t)p->p[65] << 8));
-    if (e->seq.slen < 1u) e->seq.slen = 16u;
-    if (e->seq.slen > FM106_NSTEP) e->seq.slen = FM106_NSTEP;
-    /* old presets predate SEQ (p[43]=0): default to a full-step gate,
-     * not a 39% stub that chirps on slow-attack patches */
-    e->seq.sgate  = p->p[43] < 1 ? 128 : (p->p[43] > 127 ? 127 : p->p[43]);
-    e->seq.swing  = p->p[44] > 100 ? 0 : p->p[44];
-
     /* Voice allocation mode (0 = default/Poly I, 1 = Mono unison, 2 = Poly I, 3 = Poly II) */
     if (p->p[49] == 1u) {
         fm106_set_voice_mode(e, FM106_MODE_MONO);
@@ -469,16 +458,22 @@ static void fm106_note_on(fm106_engine_t *e, uint32_t note, uint32_t vel)
         int restart_pos = -1;
         int first_free_pos = -1;
 
-        /* Walk back-to-front */
+        /* Prefer retriggering the voice that last played this note, even when
+         * that voice is still gated. The old single walk stopped at the first
+         * gated voice, so every repeated note-on allocated another free voice;
+         * the copies then stacked, and one note-off released only one of them. */
         for (int pos = (int)FM106_NUM_VOICES - 1; pos >= 0; pos--) {
             uint8_t vi = e->voice_tbl[pos];
-            if (e->voice[vi].gate) {
-                first_free_pos = pos + 1;
-                break;
-            }
             if (e->ever_played[vi] && e->last_note[vi] == (uint8_t)note) {
                 restart_pos = pos;
                 break; /* FIRST match from the back wins */
+            }
+        }
+        /* First free slot is just after the last gated voice from the back. */
+        for (int pos = (int)FM106_NUM_VOICES - 1; pos >= 0; pos--) {
+            if (e->voice[e->voice_tbl[pos]].gate) {
+                first_free_pos = pos + 1;
+                break;
             }
         }
         if (first_free_pos < 0) first_free_pos = 0;
@@ -624,7 +619,7 @@ static void fm106_seq_note_on(fm106_engine_t *e, uint32_t note, uint32_t vel, ui
         if (e->voice[i].note == (uint8_t)note && e->voice[i].gate) {
             e->voice[i].seq_vel = (uint8_t)vel;
             e->voice[i].seq_accent = accent ? 1u : 0u;
-            break;
+            if (e->voice_mode != FM106_MODE_MONO) break;
         }
     }
 }
@@ -640,7 +635,10 @@ static void fm106_note_slide_voice(fm106_engine_t *e, uint32_t vi, uint32_t new_
     v->seq_vel = (uint8_t)vel;
     v->seq_accent = accent ? 1u : 0u;
     v->age = ++e->age_counter;
-    v->base_inc = fm106_calc_inc(new_note, 0, e->dco_range);
+    e->last_note[vi] = (uint8_t)new_note;
+    v->base_inc = (e->voice_mode == FM106_MODE_MONO)
+        ? fm106_calc_unison_inc(new_note, 0, e->dco_range, vi)
+        : fm106_calc_inc(new_note, 0, e->dco_range);
     v->gliding = (v->curr_inc != v->base_inc) ? 1u : 0u;
     if (v->adsr.stage == FM106_ENV_IDLE || v->adsr.stage == FM106_ENV_RELEASE ||
         accent || (e->vca_mode == 0u && v->adsr.env14 < 1024u)) {
@@ -1060,12 +1058,28 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
             s->mc_elapsed_ms = 0; s->mc_elapsed_frac = 0;
         }
         s->mc_elapsed_frac += n * 1000u;
-        s->mc_elapsed_ms = s->mc_elapsed_frac / 44100u;
+        s->mc_elapsed_ms += s->mc_elapsed_frac / 44100u;
         s->mc_elapsed_frac %= 44100u;
         nadv = fm106_midi_clock_advance(s, s->mc_elapsed_ms);
     }
 
-    /* gate countdown (with ratchet retriggers inside the step) — counted in
+    if (!s->playing) {
+        if (s->seq_n) {
+            for (uint8_t i = 0; i < s->seq_n; i++) {
+                fm106_note_off(e, s->seq_notes[i]);
+                fm106_seq_msg_push(s, 0, s->seq_notes[i], 0);
+            }
+            s->seq_n = 0;
+        }
+        s->seq_hold = 0;
+        s->seq_off = 0;
+        s->seq_rch = 0;
+        s->seq_rch_n = 0;
+        s->seq_rch_timer = 0;
+        return;
+    }
+
+    /* gate countdown (independent of ratchet retriggers) — counted in
      * the same units as nadv (samples internal, MIDI beat-units slaved) */
     if (s->seq_n && !s->seq_hold) {
         if (s->seq_off <= nadv) {
@@ -1074,27 +1088,43 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
                 fm106_seq_msg_push(s, 0, s->seq_notes[i], 0); /* MIDI-out: note off */
             }
             s->seq_n = 0;
-            if (s->seq_rch) {          /* ratchet: refire the same notes */
-                uint32_t gate = s->seq_rch_period * (s->step[s->seq_idx].acc
-                    ? s->step[s->seq_idx].acc
-                    : (uint32_t)s->sgate * 2u) / 255u;
-                if (!gate) gate = 1;
-                fm106_step_t *st = &s->step[s->seq_idx];
-                uint8_t m = st->n > 4u ? 4u : st->n;
-                uint8_t is_acc = (uint8_t)(st->flags & FM106_SF_ACCENT);
-                for (uint8_t i = 0; i < m; i++) {
-                    fm106_seq_note_on(e, st->note[i], s->seq_rch_vel, is_acc);
-                    fm106_seq_msg_push(s, 1, st->note[i], s->seq_rch_vel); /* MIDI-out */
-                    if (s->seq_n < 4u) s->seq_notes[s->seq_n++] = st->note[i];
-                }
-                s->seq_off = gate;
-                s->seq_rch--;
-            }
+            s->seq_off = 0;
         } else {
             s->seq_off -= nadv;
         }
     }
-    if (!s->playing) return;
+    if (s->seq_rch && !s->seq_hold && s->seq_rch_period) {
+        if (s->seq_rch_timer <= nadv) {
+            uint32_t over = nadv - s->seq_rch_timer;
+            /* Release any still-sounding notes before retriggering */
+            for (uint8_t i = 0; i < s->seq_n; i++) {
+                fm106_note_off(e, s->seq_notes[i]);
+                fm106_seq_msg_push(s, 0, s->seq_notes[i], 0);
+            }
+            s->seq_n = 0;
+            uint32_t len_r = s->slen ? (uint32_t)s->slen : 1u;
+            fm106_step_t *st = &s->step[s->seq_idx % len_r];
+            uint32_t sub = s->seq_rch_period;
+            uint32_t sub_gate = st->acc
+                ? (sub * (uint32_t)st->acc / 255u)
+                : (sub * (uint32_t)s->sgate / 128u);
+            uint32_t max_gate = (sub >= 8u) ? ((sub * 7u) >> 3) : (sub > 1u ? sub - 1u : 1u);
+            if (sub_gate > max_gate) sub_gate = max_gate;
+            if (!sub_gate) sub_gate = 1u;
+            uint8_t m = st->n > 4u ? 4u : st->n;
+            uint8_t is_acc = (uint8_t)(st->flags & FM106_SF_ACCENT);
+            for (uint8_t i = 0; i < m; i++) {
+                fm106_seq_note_on(e, st->note[i], s->seq_rch_vel, is_acc);
+                fm106_seq_msg_push(s, 1, st->note[i], s->seq_rch_vel); /* MIDI-out */
+                if (s->seq_n < 4u) s->seq_notes[s->seq_n++] = st->note[i];
+            }
+            s->seq_off = (sub_gate > over) ? (sub_gate - over) : 1u;
+            s->seq_rch--;
+            s->seq_rch_timer = (sub > over) ? (sub - over) : 1u;
+        } else {
+            s->seq_rch_timer -= nadv;
+        }
+    }
 
     uint32_t period = fm106_seq_div_samples(s, s->sdiv);
     uint32_t len = s->slen ? (uint32_t)s->slen : 1u;
@@ -1125,6 +1155,7 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
         if (m == -2) { /* TIE: extend gate, keep sounding */
             s->seq_off = gate;
             s->seq_hold = (st->flags & FM106_SF_SLIDE) || next_tie;
+            s->seq_rch = 0; s->seq_rch_n = 0; s->seq_rch_timer = 0;
             continue;
         }
         if (m <= 0) { /* rest / empty / failed roll: release */
@@ -1132,7 +1163,8 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
                 fm106_note_off(e, s->seq_notes[i]);
                 fm106_seq_msg_push(s, 0, s->seq_notes[i], 0); /* MIDI-out: note off */
             }
-            s->seq_n = 0; s->seq_hold = 0; s->seq_rch = 0; s->seq_rch_n = 0;
+            s->seq_n = 0; s->seq_hold = 0; s->seq_off = 0;
+            s->seq_rch = 0; s->seq_rch_n = 0; s->seq_rch_timer = 0;
             continue;
         }
         uint8_t is_acc = (uint8_t)(st->flags & FM106_SF_ACCENT);
@@ -1147,6 +1179,32 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
                 fm106_seq_msg_push(s, 1, note[i], vel[i]); /* MIDI-out: note on */
                 if (s->seq_n < 4u) s->seq_notes[s->seq_n++] = note[i];
             }
+        } else if (e->voice_mode == FM106_MODE_MONO) {
+            /* MONO 6-voice unison legato slide: glide all 6 voices and keep
+             * mono_note / mono_stack consistent so later note-off releases cleanly. */
+            uint8_t old_note = s->seq_notes[0];
+            uint8_t new_note = note[0];
+            for (uint32_t vi = 0; vi < FM106_NUM_VOICES; vi++) {
+                fm106_note_slide_voice(e, vi, new_note, vel[0], is_acc);
+            }
+            e->mono_note = (int16_t)new_note;
+            uint8_t replaced = 0;
+            for (uint32_t si = 0; si < e->mono_stack_len; si++) {
+                if (e->mono_stack[si] == old_note) {
+                    e->mono_stack[si] = new_note;
+                    replaced = 1u;
+                    break;
+                }
+            }
+            if (!replaced && e->mono_stack_len < 16u) {
+                e->mono_stack[e->mono_stack_len++] = new_note;
+            }
+            if (new_note != old_note) {
+                fm106_seq_msg_push(s, 1, new_note, vel[0]);
+                fm106_seq_msg_push(s, 0, old_note, 0);
+            }
+            s->seq_notes[0] = new_note;
+            s->seq_n = 1;
         } else {
             /* Legato slide: pair active voices 1-to-1 (holding common chord tones
              * steady and gliding moving voices), preventing any stuck-voice leak. */
@@ -1210,16 +1268,27 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
                 }
             }
         }
-        s->seq_off = gate;
         s->seq_hold = (st->flags & FM106_SF_SLIDE) || next_tie;
         /* ratchet: arm retriggers within this step (not on slide/tie) */
+        uint32_t cur_step_len = fm106_seq_step_samples(s, period, s->seq_idx);
         if (st->ratchet > 1u && !s->seq_hold) {
+            uint32_t sub = cur_step_len / st->ratchet;
+            if (!sub) sub = 1u;
+            uint32_t sub_gate = st->acc
+                ? (sub * (uint32_t)st->acc / 255u)
+                : (sub * (uint32_t)s->sgate / 128u);
+            uint32_t max_gate = (sub >= 8u) ? ((sub * 7u) >> 3) : (sub > 1u ? sub - 1u : 1u);
+            if (sub_gate > max_gate) sub_gate = max_gate;
+            if (!sub_gate) sub_gate = 1u;
+            s->seq_off = sub_gate;
             s->seq_rch = (uint8_t)(st->ratchet - 1u);
             s->seq_rch_n = st->ratchet;
             s->seq_rch_vel = (uint8_t)(st->flags & FM106_SF_ACCENT) ? 127u : (st->vel ? st->vel : 96u);
-            s->seq_rch_period = fm106_seq_step_samples(s, period, s->seq_idx) / st->ratchet;
+            s->seq_rch_period = sub;
+            s->seq_rch_timer = sub;
         } else {
-            s->seq_rch = 0; s->seq_rch_n = 0;
+            s->seq_off = gate;
+            s->seq_rch = 0; s->seq_rch_n = 0; s->seq_rch_timer = 0;
         }
     }
 }

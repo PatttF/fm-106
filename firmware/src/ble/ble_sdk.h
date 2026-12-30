@@ -73,6 +73,10 @@ _Static_assert(__builtin_offsetof(att_data_report_t, conn_handle) == BLE_SDK_OFF
 #endif
 _Static_assert(sizeof(struct bt_event) == BLE_SDK_SZ_BT_EVENT, "bt_event");
 
+/* Additional verified constants from AC79 SDK (bluetooth.h, le/att.h) */
+#define BLE_SDK_HCI_EVENT_ENCRYPTION_CHANGE 0x08
+#define BLE_SDK_ATT_OP_READ 3
+
 /* the ble_op_* macros (ble_api.h:513, 542, 610, 639, 973) and the scan / connect ones (ble_api.h, same form) */
 #define ble_op_disconnect(h) ble_user_cmd_prepare(BLE_SDK_CMD_DISCONNECT, 1, (int)(h))
 #define ble_op_att_send_init(h, ram, size, payload) \
@@ -126,6 +130,8 @@ void multi_att_set_ccc_config(uint16_t conn_handle, uint16_t att_handle, uint16_
 uint16_t multi_att_get_ccc_config(uint16_t conn_handle, uint16_t att_handle);
 int multi_att_clear_ccc_config(uint16_t conn_handle);
 void sm_just_works_confirm(uint16_t con_handle);
+_Bool sm_api_request_pairing(uint16_t con_handle);
+void sm_set_master_pair_redo(int enable);
 void sm_set_request_security(int enable);
 void sm_event_callback_set(void (*cbk_sm_ph)(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size));
 #define ble_op_adv_enable(en) ble_user_cmd_prepare(BLE_SDK_CMD_ADV_ENABLE, 1, (int)(en))

@@ -345,6 +345,7 @@ static struct {
     uint8_t last_reason;                            /* the HCI reason of its last disconnect */
     uint32_t fail_seen;                             /* the target's last sighting when it failed */
     uint16_t drops, tries;                          /* links lost; connects tried */
+    uint8_t enc, pair_sent;                         /* encrypted; Just Works pairing requested */
     char name[24];                                  /* the scanned name, at the connect */
 } sl[2];
 static uint8_t disc_slot;                           /* the slot whose discovery runs (one at a time) */
@@ -356,7 +357,7 @@ static uint32_t deadline_ms;
 static const char *err_text = "";                   /* the last error (ble_err) */
 static uint32_t err_code;
 static uint8_t att_ram[BLE_SDK_ATT_CTRL_BLOCK_SIZE + ATT_MTU + 1024u] __attribute__((aligned(4)));   /* (all links' sends) */
-static uint8_t search_ram[512] __attribute__((aligned(4)));
+static uint8_t search_ram[1024] __attribute__((aligned(4)));
 static uint32_t ring[64], ring_h, ring_t, ring_lost;   /* BLE-MIDI as USB-MIDI packets, to the main loop */
 /* FM-Link (the core's bt_fml.c, fmlink.c): its messages in, each with the TIMER4 tick it came at (the offset between
  * two FM-1s is measured from these), to the main loop (ble_service: core_fml_rx); out by ble_fml_send */
@@ -480,6 +481,7 @@ static void cbk_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, 
         }
         sl[i].con = h;
         sl[i].midi = sl[i].fml = 0;
+        sl[i].enc = sl[i].pair_sent = 0;
         hs.s[i].dropping = 0;
         if (i == 0)
             ble_midi_reset(&bm);
@@ -501,6 +503,7 @@ static void cbk_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, 
             sl[i].drops += hs.s[i].st == HS_UP;
             sl[i].last_reason = packet[5];
             sl[i].con = sl[i].midi = sl[i].fml = 0;
+            sl[i].enc = sl[i].pair_sent = 0;
             ble_op_multi_att_send_conn_handle(0, i, 1);
             hs.s[i].st = HS_IDLE;
             hs.s[i].dropping = 0;
@@ -519,6 +522,21 @@ static void cbk_packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, 
         con_handle = 0;
         fml_heard = 0;
         ble_ev(EV_DISCONNECTED);                   /* (IDLE, then ble_dev advertises again) */
+        break;
+    case BLE_SDK_HCI_EVENT_ENCRYPTION_CHANGE:      /* status [2], handle [3..4], enabled [5] */
+        h = (uint16_t)(packet[3] | packet[4] << 8);
+        if (packet[2] == 0u && packet[5] != 0u && (i = ble_slot_of(h)) >= 0) {
+            sl[i].enc = 1;
+            if (i == 0 && sl[0].midi) {
+                static const uint8_t on[2] = {1, 0};   /* re-enable CCCD notifications over encrypted link */
+                ble_op_multi_att_send_data(sl[0].con, sl[0].midi + 1u, (void *)on, 2, BLE_SDK_ATT_OP_WRITE);
+            } else if (hs.s[i].st == HS_DISCOVERING && !sl[i].midi && !sl[i].fml) {
+                user_client_init(h, search_ram, sizeof search_ram);
+                disc_slot = (uint8_t)i;
+                hs.s[i].deadline_ms = core_ms() + 10000u;
+                ble_op_search_profile_all();
+            }
+        }
         break;
     default:
         break;
@@ -541,6 +559,7 @@ void ble_profile_init(void)
     sm_set_authentication_requirements(0);
     sm_set_encryption_key_size_range(7, 16);
     sm_set_master_request_pair(0);
+    sm_set_master_pair_redo(1);                    /* auto re-pair on key missing (no flash VM) */
     sm_set_request_security(0);                    /* (the FM-1 never asks a host to pair) */
     sm_event_callback_set(sm_cb);
     gatt_client_init();
@@ -619,6 +638,10 @@ void user_client_report_search_result(search_result_t *r)
             hs.s[0].st = HS_UP;
             sl[0].nfail = 0;
             ctrl_up = 1;
+            if (!sl[0].enc && !sl[0].pair_sent) {
+                sl[0].pair_sent = 1;               /* Just Works pairing for strict BLE-MIDI peers (e.g. Korg microKEY Air) */
+                sm_api_request_pairing(sl[0].con);
+            }
         } else if (i == 1 && sl[1].fml) {
             hs.s[1].st = HS_UP;
             sl[1].nfail = 0;                    /* (FM-Link: the FM-1 notifies once written to) */
@@ -890,8 +913,16 @@ _Static_assert(BLE_LS_IDLE == HS_IDLE && BLE_LS_CONNECTING == HS_CONNECTING && B
                BLE_LS_UP == HS_UP, "ble_core.h's link states");
 uint32_t ble_ui_state(void)
 {
-    if (st == BLE_IDLE && hs.scan_on)
-        return BLE_ST_SCANNING;
+    if (!role_now && st == BLE_IDLE) {
+        if (ctrl_up || hs.s[1].st == HS_UP)
+            return BLE_ST_SUBSCRIBED;
+        if (hs.s[0].st == HS_DISCOVERING || hs.s[1].st == HS_DISCOVERING)
+            return BLE_ST_DISCOVERING;
+        if (hs.s[0].st == HS_CONNECTING || hs.s[1].st == HS_CONNECTING)
+            return BLE_ST_CONNECTING;
+        if (hs.scan_on)
+            return BLE_ST_SCANNING;
+    }
     return st;
 }
 const char *ble_ui_err(uint32_t *code) { return ble_err(code); }

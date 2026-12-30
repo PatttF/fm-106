@@ -590,10 +590,13 @@ static void bt_get_status_str(char *out, uint32_t max_len)
         }
     } else if (st == BLE_ST_SCANNING) {
         str_cpy(out, "SCANNING...", max_len);
-    } else if (st == BLE_ST_CONNECTING) {
+    } else if (st == BLE_ST_CONNECTING || st == BLE_ST_DISCOVERING) {
         str_cpy(out, "CONNECTING...", max_len);
     } else {
-        str_cpy(out, "READY", max_len);
+        uint32_t code = 0;
+        const char *err = ble_ui_err(&code);
+        if (err && err[0]) str_cpy(out, err, max_len);
+        else str_cpy(out, "READY", max_len);
     }
 }
 

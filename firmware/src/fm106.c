@@ -290,7 +290,9 @@ static uint16_t g_seq_cursor   = 0;        /* edit cursor: step 0..slen-1 */
 static uint8_t  g_seq_view_lo  = 48;        /* bottom pitch of roll window */
 static uint16_t g_seq_view_step= 0;         /* first visible step (0..slen-16) */
 static uint8_t  g_seq_rec_arm  = 0;         /* live-record armed */
-static uint32_t g_clk_next     = 0;         /* master clock out: next F8 due (ms) */
+static uint8_t  g_clk_active   = 0;         /* master clock out: running flag */
+static uint32_t g_clk_last_ms  = 0;         /* master clock out: last tick (ms) */
+static uint32_t g_clk_acc      = 0;         /* master clock out: Bresenham accumulator */
 static uint8_t  g_seq_last_pitch = 60;      /* last entered pitch (for follow) */
 static uint8_t  g_seq_row      = 60;        /* K2: selected pitch row (scale cursor) */
 static uint8_t  g_seq_dirty    = 1;         /* redraw request */
@@ -325,6 +327,17 @@ static uint8_t  g_note_menu_sel = 0;
 #define SEQ_HOLD_SLOTS 4u
 static struct { uint8_t pitch, used; uint16_t step; uint32_t t0; } g_seq_hold[SEQ_HOLD_SLOTS];
 
+static void seq_clear_holds(void)
+{
+    for (uint8_t h = 0; h < SEQ_HOLD_SLOTS; h++) g_seq_hold[h].used = 0;
+}
+
+static inline uint8_t seq_sgate_to_acc(uint8_t sgate)
+{
+    uint32_t v = ((uint32_t)sgate * 255u + 64u) / 128u;
+    return (uint8_t)(v < 1u ? 1u : (v > 255u ? 255u : v));
+}
+
 #define SEQ_ROLL_X0   34                   /* step-area left edge */
 #define SEQ_STEP_W    12                   /* per-step column width */
 #define SEQ_ROWS      14                   /* visible pitch rows */
@@ -353,7 +366,8 @@ static void seq_note_name(uint8_t pitch, char *buf)
  * reader must see step 0 there, or the playhead flashes on the right edge. */
 static uint16_t seq_ph_idx(const fm106_seq_t *s)
 {
-    return (s->seq_pos >= 0x7FFFFFFFu) ? 0u : s->seq_idx;
+    uint16_t len = s->slen ? s->slen : 1u;
+    return (s->seq_pos >= 0x7FFFFFFFu) ? 0u : (uint16_t)(s->seq_idx % len);
 }
 
 static uint16_t seq_ui_edit_idx(void)
@@ -596,17 +610,25 @@ static void seq_transport_cmd(uint8_t cmd, int send_midi_out)
     g_seq_step_held = 0;
     if (cmd == 0u || (cmd == 3u && was)) {
         if (was) {
-            uint8_t nflush = s->seq_n;
             uint8_t flushed[4];
-            for (uint8_t i = 0; i < nflush; i++) flushed[i] = s->seq_notes[i];
+            uint8_t nflush = 0;
             uint8_t och = (g_synth.midi_out_ch - 1u) & 0x0Fu;
             fm1_irq_off();
-            for (uint8_t i = 0; i < s->seq_n; i++) fm106_note_off(&g_synth, s->seq_notes[i]);
+            nflush = s->seq_n > 4u ? 4u : s->seq_n;
+            for (uint8_t i = 0; i < nflush; i++) {
+                flushed[i] = s->seq_notes[i];
+                fm106_note_off(&g_synth, s->seq_notes[i]);
+            }
             s->seq_n = 0;
             s->seq_hold = 0;
+            s->seq_off = 0;
+            s->seq_rch = 0;
+            s->seq_rch_n = 0;
+            s->seq_rch_timer = 0;
             s->playing = 0;
             s->msg_tail = s->msg_head;  /* drop queued seq MIDI events */
             fm1_irq_on();
+            seq_clear_holds();
             /* release any externally-sounding seq notes (main loop → midi_send ok) */
             for (uint8_t i = 0; i < nflush; i++) midi_send(0x80u | och, flushed[i], 0u);
             if (send_midi_out) {
@@ -625,14 +647,24 @@ static void seq_transport_cmd(uint8_t cmd, int send_midi_out)
             }
         }
     } else if (cmd == 1u || (cmd == 3u && !was)) {
+        uint8_t flushed[4];
+        uint8_t nflush = 0;
+        uint8_t och = (g_synth.midi_out_ch - 1u) & 0x0Fu;
         fm1_irq_off();
+        nflush = s->seq_n > 4u ? 4u : s->seq_n;
+        for (uint8_t i = 0; i < nflush; i++) {
+            flushed[i] = s->seq_notes[i];
+            fm106_note_off(&g_synth, s->seq_notes[i]);
+        }
         fm106_param_snapshot(&g_synth); /* p-lock diff starts from the live sound */
         fm106_seq_start(s);
         fm1_irq_on();
+        seq_clear_holds();
+        for (uint8_t i = 0; i < nflush; i++) midi_send(0x80u | och, flushed[i], 0u);
         if (send_midi_out) {
             seq_clock_out(0xFAu);
             uint8_t tr_cc = set.cc_map[43];
-            if (tr_cc < 128u) panel_send_cc(0xB0u | ((g_synth.midi_out_ch - 1u) & 0x0Fu), tr_cc, 1u);
+            if (tr_cc < 128u) panel_send_cc(0xB0u | och, tr_cc, 1u);
         }
     }
     g_seq_dirty = 1;
@@ -891,7 +923,7 @@ static void fm106_apply_cc(uint8_t entry, uint8_t d2)
         break;
     case 49:
         g_seq_rec_arm = d2 >= 64u;
-        if (!g_seq_rec_arm) count_in_cancel();
+        if (!g_seq_rec_arm) { count_in_cancel(); seq_clear_holds(); }
         break;
     default:
         break;
@@ -1077,7 +1109,7 @@ static void seq_ui_adjust_gate(int32_t d)
 {
     fm1_irq_off();
     fm106_step_t *st = &g_synth.seq.step[seq_ui_edit_idx()];
-    int32_t g = st->acc ? (int32_t)st->acc : (int32_t)g_synth.seq.sgate;
+    int32_t g = st->acc ? (int32_t)st->acc : (int32_t)seq_sgate_to_acc(g_synth.seq.sgate);
     g += d * 8;
     if (g < 1) g = 1;
     if (g > 255) g = 255;
@@ -1327,8 +1359,13 @@ static void seq_note_release(uint8_t pitch)
             g_seq_hold[h].used = 0;
             uint16_t len = s->slen ? s->slen : 1u;
             idx %= len;
-            uint32_t base = fm106_seq_div_samples(s, s->sdiv);
-            uint32_t period_ms = base ? (base * 1000u) / 44100u : 0u;
+            uint32_t q_samples = (s->midi_sync_active && s->midi_beat_samples)
+                ? s->midi_beat_samples
+                : ((uint32_t)44100u * 60u / (s->bpm ? s->bpm : 120u));
+            uint32_t base_samples = (s->sdiv < 6u) ? (q_samples / fm106_seq_div_den[s->sdiv])
+                                  : (s->sdiv < 10u) ? (q_samples << (s->sdiv - 5u))
+                                  : (q_samples / fm106_seq_div_den[s->sdiv % 6u]);
+            uint32_t period_ms = base_samples ? (base_samples * 1000u) / 44100u : 0u;
             fm1_irq_off();
             if (!period_ms || held_ms < period_ms) {
                 uint8_t acc = 255u;
@@ -1340,10 +1377,11 @@ static void seq_note_release(uint8_t pitch)
             } else {
                 uint32_t full = held_ms / period_ms;
                 uint32_t rem  = held_ms % period_ms;
-                if (full >= len) full = (uint32_t)(len - 1u);
+                uint32_t ties = (rem == 0u) ? (full > 0u ? full - 1u : 0u) : full;
+                if (ties >= len) ties = (uint32_t)(len - 1u);
                 fm106_step_t *orig = &s->step[idx];
                 orig->acc = 255u;
-                for (uint32_t k = 1u; k <= full; k++) {
+                for (uint32_t k = 1u; k <= ties; k++) {
                     fm106_step_t *st = &s->step[(idx + (uint16_t)k) % len];
                     if (st->n && st->time != FM106_ST_TIE) break; /* occupied note: don't clobber */
                     st->time = FM106_ST_TIE;
@@ -1351,11 +1389,12 @@ static void seq_note_release(uint8_t pitch)
                     st->n    = orig->n > 4u ? 4u : orig->n;
                     for (uint8_t ni = 0; ni < st->n; ni++) st->note[ni] = orig->note[ni];
                 }
-                if (rem && full > 0u && full < len) {
-                    fm106_step_t *st = &s->step[(idx + (uint16_t)full) % len];
+                if (rem && ties > 0u && ties < len) {
+                    fm106_step_t *st = &s->step[(idx + (uint16_t)ties) % len];
                     if (st->time == FM106_ST_TIE) {
                         uint8_t acc = (uint8_t)((rem * 255u) / period_ms);
-                        if (acc) st->acc = acc;
+                        if (!acc) acc = 1u;
+                        st->acc = acc;
                     }
                 }
             }
@@ -1845,7 +1884,7 @@ static void seq_ui_menu_adjust(int32_t d)
     }
     case 5: /* REC arm */
         g_seq_rec_arm = (d > 0) ? 1u : 0u;
-        if (!g_seq_rec_arm) count_in_cancel();
+        if (!g_seq_rec_arm) { count_in_cancel(); seq_clear_holds(); }
         g_seq_dirty = 1;
         break;
     case 6: /* DUP BARS (16->32->64->128, copying steps + p-locks) */
@@ -2096,7 +2135,7 @@ static void draw_seq_fader_guide(void)
 
     val[0] = (int32_t)cur + 1;                      max[0] = (int32_t)len;
     val[1] = (int32_t)g_seq_row;                    max[1] = 127;
-    val[2] = st->acc ? (int32_t)st->acc : (int32_t)s->sgate;           max[2] = 255;
+    val[2] = st->acc ? (int32_t)st->acc : (int32_t)seq_sgate_to_acc(s->sgate);           max[2] = 255;
     val[3] = (int32_t)st->vel;                      max[3] = 127;
 
     cv_begin(240, 50, C_BG);
@@ -3365,19 +3404,30 @@ static void fm106_app_frame(void)
         /* REC+PLAY count-in: clicks, then the transport starts on the downbeat */
         count_in_tick();
 
-        /* master MIDI clock out (SYNC=MASTER): 24 x F8 per beat while playing */
+        /* master MIDI clock out (SYNC=MASTER): 24 x F8 per beat while playing (exact fractional accumulator) */
         if (g_synth.sync_mode == 1u && g_synth.seq.playing && !g_synth.seq.midi_sync_active) {
             uint32_t now = fm106_now_ms();
             uint32_t bpm = g_synth.seq.bpm ? g_synth.seq.bpm : 120u;
-            uint32_t gap = 60000u / (bpm * 24u);
-            if (!g_clk_next) g_clk_next = now + gap;
-            while ((int32_t)(now - g_clk_next) >= 0) {
-                midi_send(0xF8u, 0, 0);
-                g_clk_next += gap;
-                if ((int32_t)(now - g_clk_next) >= (int32_t)gap * 4) { g_clk_next = now; break; }
+            if (!g_clk_active) {
+                g_clk_active = 1u;
+                g_clk_last_ms = now;
+                g_clk_acc = 0u;
+            } else {
+                uint32_t dt = now - g_clk_last_ms;
+                if (dt > 250u) { dt = 0u; g_clk_acc = 0u; }
+                g_clk_last_ms = now;
+                g_clk_acc += dt * bpm * 24u;
+                uint32_t sent = 0u;
+                while (g_clk_acc >= 60000u && sent < 4u) {
+                    midi_send(0xF8u, 0, 0);
+                    g_clk_acc -= 60000u;
+                    sent++;
+                }
+                if (g_clk_acc >= 240000u) g_clk_acc %= 60000u;
             }
         } else {
-            g_clk_next = 0;
+            g_clk_active = 0u;
+            g_clk_acc = 0u;
         }
 
         g_where = 0x20;
@@ -3561,7 +3611,7 @@ static void fm106_app_frame(void)
         }
         /* SEQ page: REC arm; SEL/ENV flags */
         if (g_ui_mode == UI_MODE_NORMAL && g_current_page == PAGE_SEQ) {
-            if (b & (1u << BTN_REC)) { g_seq_rec_arm ^= 1u; if (!g_seq_rec_arm) count_in_cancel(); g_seq_dirty = 1; dirty_screen = 1; }
+            if (b & (1u << BTN_REC)) { g_seq_rec_arm ^= 1u; if (!g_seq_rec_arm) { count_in_cancel(); seq_clear_holds(); } g_seq_dirty = 1; dirty_screen = 1; }
             if (b & (1u << BTN_SEL)) {
                 if (g_seq_menu_on) g_seq_menu_sel = (g_seq_menu_sel + SEQ_MENU_COUNT - 1u) % SEQ_MENU_COUNT;
                 else if (g_note_menu_on) g_note_menu_sel = (g_note_menu_sel + NOTE_MENU_COUNT - 1u) % NOTE_MENU_COUNT;
@@ -4293,9 +4343,37 @@ static void fm106_app_frame(void)
             /* System Realtime (clock/transport) — arrives interleaved on the
              * status byte, so handle before the channel-type nibble. */
             if (st >= 0xF8u) {
-                if (st == 0xF8u)      fm106_midi_clock_pulse(&g_synth.seq, fm106_now_ms());
-                else if (st == 0xFAu || st == 0xFBu || st == 0xFCu)
-                    fm106_midi_clock_transport(&g_synth.seq, st);
+                if (g_synth.sync_mode == 2u) {
+                    if (st == 0xF8u) {
+                        fm1_irq_off();
+                        fm106_midi_clock_pulse(&g_synth.seq, fm106_now_ms());
+                        fm1_irq_on();
+                    } else if (st == 0xFCu) {
+                        seq_transport_cmd(0u, 0);
+                        dirty_screen = 1;
+                    } else if (st == 0xFAu) {
+                        uint8_t flushed[4];
+                        uint8_t nflush = 0;
+                        uint8_t och = (g_synth.midi_out_ch - 1u) & 0x0Fu;
+                        fm1_irq_off();
+                        nflush = g_synth.seq.seq_n > 4u ? 4u : g_synth.seq.seq_n;
+                        for (uint8_t i = 0; i < nflush; i++) {
+                            flushed[i] = g_synth.seq.seq_notes[i];
+                            fm106_note_off(&g_synth, g_synth.seq.seq_notes[i]);
+                        }
+                        fm106_param_snapshot(&g_synth);
+                        fm106_midi_clock_transport(&g_synth.seq, 0xFAu);
+                        fm1_irq_on();
+                        seq_clear_holds();
+                        for (uint8_t i = 0; i < nflush; i++) midi_send(0x80u | och, flushed[i], 0u);
+                        dirty_screen = 1;
+                    } else if (st == 0xFBu) {
+                        fm1_irq_off();
+                        fm106_midi_clock_transport(&g_synth.seq, 0xFBu);
+                        fm1_irq_on();
+                        dirty_screen = 1;
+                    }
+                }
                 continue;
             }
             /* channel filter: IN = All (0) hears everything, 1..16 only their

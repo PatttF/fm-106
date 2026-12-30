@@ -7482,81 +7482,92 @@ function setupEventListeners() {
     document.getElementById('btn-export-bank').addEventListener('click', () => exportBankSyx());
     document.getElementById('btn-export-json').addEventListener('click', () => exportLibraryJson());
 
-    // Restore Factory Defaults (resets user banks to defaults)
-    document.getElementById('btn-restore-factory').addEventListener('click', () => {
-        if (confirm('Restore User Banks to default starting sounds?')) {
-            for (let i = 0; i < 128; i++) {
-                const copy = JSON.parse(JSON.stringify(FACTORY_PRESETS[i]));
-                const prefix = i < 64 ? 'UA' : 'UB';
-                const subIdx = i % 64;
-                const grp = Math.floor(subIdx / 8) + 1;
-                const ptc = (subIdx % 8) + 1;
-                copy.name = copy.name.replace(/^[AB]\d\d\s*/, `${prefix}${grp}${ptc} `);
-                copy.isBlank = false;
-                copy.isInit = false;
-                const targetIdx = (i < 64) ? (131 + i) : (196 + (i - 64));
-                allPresets[targetIdx] = { ...copy, ...encodeExtendedDefaults(copy) };
+    // Restore Factory Defaults (optional button; guard so missing DOM never aborts setup)
+    const btnRestoreFactory = document.getElementById('btn-restore-factory');
+    if (btnRestoreFactory) {
+        btnRestoreFactory.addEventListener('click', () => {
+            if (confirm('Restore User Banks to default starting sounds?')) {
+                for (let i = 0; i < 128; i++) {
+                    const copy = JSON.parse(JSON.stringify(FACTORY_PRESETS[i]));
+                    const prefix = i < 64 ? 'UA' : 'UB';
+                    const subIdx = i % 64;
+                    const grp = Math.floor(subIdx / 8) + 1;
+                    const ptc = (subIdx % 8) + 1;
+                    copy.name = copy.name.replace(/^[AB]\d\d\s*/, `${prefix}${grp}${ptc} `);
+                    copy.isBlank = false;
+                    copy.isInit = false;
+                    const targetIdx = (i < 64) ? (131 + i) : (196 + (i - 64));
+                    allPresets[targetIdx] = { ...copy, ...encodeExtendedDefaults(copy) };
+                }
+                loadPresetToUI(allPresets[selectedSlot]);
+                renderPresetList();
+                showToast('User Banks reset to default sounds.', 'success');
             }
-            loadPresetToUI(allPresets[selectedSlot]);
-            renderPresetList();
-            showToast('User Banks reset to default sounds.', 'success');
-        }
-    });
+        });
+    }
 
     // Init patch
-    document.getElementById('btn-init-patch').addEventListener('click', () => {
-        if (isFactorySlot(selectedSlot)) {
-            showToast('Factory Presets are read-only ROM. Click "Copy to User" to initialize and edit.', 'warning');
-            return;
-        }
-        if (isInitSlot(selectedSlot)) {
-            showToast('Init presets are templates and cannot be overridden. Select a User slot (UA11..UB88).', 'warning');
-            return;
-        }
-        allPresets[selectedSlot] = {
-            name: `${indexToSlot(selectedSlot)} Init Saw`,
-            sliders: [0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 30, 100, 20, 0],
-            sw1: 0x12, // 8', Saw on
-            sw2: 0x10, // HPF Flat
-            isBlank: false,
-            ...encodeExtendedDefaults({ sliders: [0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 30, 100, 20, 0] })
-        };
-        loadPresetToUI(allPresets[selectedSlot]);
-        renderPresetList();
-        auditionCurrentPreset();
-        showToast('Initialized user patch to basic saw.', 'info');
-    });
+    const btnInitPatch = document.getElementById('btn-init-patch');
+    if (btnInitPatch) {
+        btnInitPatch.addEventListener('click', () => {
+            if (isFactorySlot(selectedSlot)) {
+                showToast('Factory Presets are read-only ROM. Click "Copy to User" to initialize and edit.', 'warning');
+                return;
+            }
+            if (isInitSlot(selectedSlot)) {
+                showToast('Init presets are templates and cannot be overridden. Select a User slot (UA11..UB88).', 'warning');
+                return;
+            }
+            allPresets[selectedSlot] = {
+                name: `${indexToSlot(selectedSlot)} Init Saw`,
+                sliders: [0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 30, 100, 20, 0],
+                sw1: 0x12, // 8', Saw on
+                sw2: 0x10, // HPF Flat
+                isBlank: false,
+                ...encodeExtendedDefaults({ sliders: [0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 100, 0, 30, 100, 20, 0] })
+            };
+            loadPresetToUI(allPresets[selectedSlot]);
+            renderPresetList();
+            auditionCurrentPreset();
+            showToast('Initialized user patch to basic saw.', 'info');
+        });
+    }
 
     // File picker
     const filePicker = document.getElementById('file-picker');
-    document.getElementById('btn-import-file').addEventListener('click', () => filePicker.click());
-    filePicker.addEventListener('change', (e) => {
-        if (e.target.files.length > 0) {
-            handleImportedFiles(e.target.files);
-            filePicker.value = '';
-        }
-    });
+    const btnImportFile = document.getElementById('btn-import-file');
+    if (filePicker && btnImportFile) {
+        btnImportFile.addEventListener('click', () => filePicker.click());
+        filePicker.addEventListener('change', (e) => {
+            if (e.target.files.length > 0) {
+                handleImportedFiles(e.target.files);
+                filePicker.value = '';
+            }
+        });
+    }
 
     // Drag and Drop
     const dropOverlay = document.getElementById('drop-overlay');
-    window.addEventListener('dragenter', (e) => {
-        e.preventDefault();
-        dropOverlay.classList.add('visible');
-    });
-    dropOverlay.addEventListener('dragover', (e) => {
-        e.preventDefault();
-    });
-    dropOverlay.addEventListener('dragleave', (e) => {
-        e.preventDefault();
-        dropOverlay.classList.remove('visible');
-    });
-    dropOverlay.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropOverlay.classList.remove('visible');
-        if (e.dataTransfer.files.length > 0) {
-            handleImportedFiles(e.dataTransfer.files);
-        }
-    });
+    if (dropOverlay) {
+        window.addEventListener('dragenter', (e) => {
+            e.preventDefault();
+            dropOverlay.classList.add('visible');
+        });
+        dropOverlay.addEventListener('dragover', (e) => {
+            e.preventDefault();
+        });
+        dropOverlay.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            dropOverlay.classList.remove('visible');
+        });
+        dropOverlay.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropOverlay.classList.remove('visible');
+            if (e.dataTransfer.files.length > 0) {
+                handleImportedFiles(e.dataTransfer.files);
+            }
+        });
+    }
 }
 
 // Initialize App on DOM Load

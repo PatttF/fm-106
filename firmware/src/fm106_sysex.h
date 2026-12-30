@@ -206,11 +206,12 @@ static void fm106_load_init_preset(fm106_engine_t *e, const char *name)
     e->chorus.mode = FM106_CHORUS_OFF;
     e->dco_range = 1; e->arp_mode = 0; e->arp_range = 1;
     e->dco_pwm_mode = 0; e->vcf_env_polarity = 0; e->vca_mode = 0;
-    e->fx[0].type = FM106_FX_OFF; e->fx[0].mix = 0;
-    e->fx[1].type = FM106_FX_OFF; e->fx[1].mix = 0;
-    e->fx[2].type = FM106_FX_OFF; e->fx[2].mix = 0;
-    e->fx[3].type = FM106_FX_OFF; e->fx[3].mix = 0;
-    e->reverb.on = 0u; e->reverb.mix = 48u; e->reverb.decay = 84u; e->reverb.shimmer = 68u;
+    for (uint32_t i = 0; i < FM106_FX_SLOTS; i++) {
+        fm106_fx_init(&e->fx[i], i);
+    }
+    fm106_dimension_init(&e->dimension);
+    fm106_reverb_init(&e->reverb);
+    fm106_set_voice_mode(e, FM106_MODE_POLY1);
     for (uint32_t i = 0; i < FM106_NUM_VOICES; i++) {
         fm106_adsr_params(&e->voice[i].adsr, e->env_a, e->env_d, e->env_s, e->env_r);
         e->voice[i].dco.saw_on = 1; e->voice[i].dco.pulse_on = 0; e->voice[i].dco.sub_on = 0;
@@ -667,6 +668,8 @@ static void fm106_ext_to_engine(fm106_engine_t *e, const uint8_t *x, uint32_t le
         fm106_param_set(e, 41, x[16] & 0x7Fu);
         fm106_param_set(e, 42, x[17] & 0x7Fu);
         fm106_param_set(e, 43, x[18] & 0x7Fu);
+    } else {
+        fm106_dimension_init(&e->dimension);
     }
 }
 
@@ -880,7 +883,13 @@ static void fm106_sysex_handle(const uint8_t *p, uint32_t n)
             }
             g_synth.patch_name[len] = '\0';
         }
-        if (n >= 38u + 15u) fm106_ext_to_engine(&g_synth, p + 38, n - 38u);
+        if (n >= 38u + 15u) {
+            fm106_ext_to_engine(&g_synth, p + 38, n - 38u);
+        } else {
+            fm106_fx_init(&g_synth.fx[0], 0);
+            fm106_dimension_init(&g_synth.dimension);
+            fm106_reverb_init(&g_synth.reverb);
+        }
         g_dirty_screen = 1;
         return;
     }
