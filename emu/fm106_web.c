@@ -136,21 +136,42 @@ static void lcd_sync(void) {}
 /* Flash Storage */
 #define SETTINGS_FLASH_OFFSET 0xFC000u
 #define PRESETS_FLASH_OFFSET  0x97000u
+#define WEB_SETTINGS_MAGIC    0x59474E44u /* "DNGY", matching platform.c */
+
+static uint32_t web_crc32(const uint8_t *p, uint32_t n)
+{
+    uint32_t c = 0xFFFFFFFFu, k;
+    while (n--) {
+        c ^= *p++;
+        for (k = 0; k < 8u; k++)
+            c = c & 1u ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+    }
+    return ~c;
+}
 
 static int settings_load(void *dst, uint32_t n)
 {
-    if (n > 4096u) return -1;
+    if (n > 256u) return -1;
     uint8_t *s = nor + SETTINGS_FLASH_OFFSET;
     if (s[0] == 0xFF && s[1] == 0xFF) return -1;
-    memcpy(dst, s, n);
+    uint32_t h[3];
+    memcpy(h, s, sizeof h);
+    if (h[0] != WEB_SETTINGS_MAGIC || h[1] != n || web_crc32(s + sizeof h, n) != h[2]) {
+        memset(s, 0xFF, 4096u);
+        web_flash_writes++;
+        return -1;
+    }
+    memcpy(dst, s + sizeof h, n);
     return 0;
 }
 
 static int settings_save(const void *src, uint32_t n)
 {
-    if (n > 4096u) return -1;
+    if (n > 256u) return -1;
+    uint32_t h[3] = { WEB_SETTINGS_MAGIC, n, web_crc32((const uint8_t *)src, n) };
     memset(nor + SETTINGS_FLASH_OFFSET, 0xFF, 4096u);
-    memcpy(nor + SETTINGS_FLASH_OFFSET, src, n);
+    memcpy(nor + SETTINGS_FLASH_OFFSET, h, sizeof h);
+    memcpy(nor + SETTINGS_FLASH_OFFSET + sizeof h, src, n);
     web_flash_writes++;
     return 0;
 }
@@ -165,8 +186,8 @@ static int presets_flash_read(void *dst, uint32_t n)
 
 static int presets_flash_save(const void *src, uint32_t n)
 {
-    if (n > 4096u * 8u) return -1;
-    memset(nor + PRESETS_FLASH_OFFSET, 0xFF, 4096u * 8u);
+    if (n > 4096u * 4u) return -1;
+    memset(nor + PRESETS_FLASH_OFFSET, 0xFF, 4096u * 4u);
     memcpy(nor + PRESETS_FLASH_OFFSET, src, n);
     web_flash_writes++;
     return 0;

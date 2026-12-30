@@ -388,12 +388,15 @@ function label(parent, x, y, s, size, font = SANS, ink = "var(--label)") {
 const KEYNAMES = ["F", "F♯", "G", "G♯", "A", "A♯", "B", "C", "C♯", "D", "D♯", "E"];
 const keyName = (k) => KEYNAMES[k % 12] + (3 + Math.floor((k + 5) / 12));
 
-let node = null, btnMask = 0, keyMask = 0, latched = 0, masterValue = 700, lastLeds = [0, 0, 0, 0, 0], layout = null;
+let node = null, audioCtx = null, btnMask = 0, keyMask = 0, latched = 0, masterValue = 700, lastLeds = [0, 0, 0, 0, 0], layout = null;
 const angle = Object.fromEntries(KNOBS.map((n) => [n, 0]));
 angle.MASTER = -135 + 270 * masterValue / 1023;
 const knobs = [], buttons = [], keys = [];
 const btnBy = new Map(), keyBy = new Map();
 const send = (m) => { if (node) node.port.postMessage(m); };
+const wakeAudio = () => {
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+};
 
 function build(name) {
   const L = LAYOUTS[name];
@@ -498,6 +501,7 @@ function build(name) {
 }
 
 function syncButtons(redraw) {
+  wakeAudio();
   let m = latched;
   for (const b of btnBy.values()) m |= 1 << b;
   if (m !== btnMask) { btnMask = m; send({ type: "buttons", mask: m }); }
@@ -511,6 +515,7 @@ function syncButtons(redraw) {
 }
 
 function syncKeys(redraw) {
+  wakeAudio();
   let m = 0;
   for (const k of keyBy.values()) m |= 1 << k;
   if (m !== keyMask) { keyMask = m; send({ type: "keys", mask: m }); }
@@ -569,6 +574,7 @@ function setMaster(v) {
 
 function turn(k, n) {
   if (!n) return;
+  wakeAudio();
   if (k.role === "master") setMaster(masterValue + n * 16);
   else {
     angle[k.name] = (angle[k.name] + n * 18) % 360;
@@ -748,8 +754,10 @@ async function switchOn() {
   go.textContent = "Booting FM-106…";
   try {
     const ac = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
+    audioCtx = ac;
+    ac.resume().catch(() => {});
     const [wasm] = await Promise.all([
-      fetch("fm106.wasm").then((r) => {
+      fetch("fm106.wasm", { cache: "no-cache" }).then((r) => {
         if (!r.ok) throw new Error(`fm106.wasm: ${r.status}`);
         return r.arrayBuffer();
       }),
@@ -757,6 +765,10 @@ async function switchOn() {
     ]);
 
     node = new AudioWorkletNode(ac, "fm106", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    node.onprocessorerror = (e) => {
+      console.error("FM-106 AudioWorklet error:", e);
+      say("Audio engine error — check console.");
+    };
     node.connect(ac.destination);
 
     await new Promise((res, rej) => {

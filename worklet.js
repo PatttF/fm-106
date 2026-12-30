@@ -65,9 +65,9 @@ if (typeof registerProcessor === "function") {
           ex.web_nor_erase();
           restoreSectors(new Uint8Array(ex.memory.buffer, ex.web_nor(), ex.web_nor_size()), m.sectors);
           ex.web_master(m.master ?? 700);
+          this.sentWrites = ex.web_flash_writes_count();
           ex.web_boot();
           this.ex = ex;
-          this.sentWrites = ex.web_flash_writes_count();
           this.port.postMessage({ type: "ready", rate: ex.web_sample_rate() });
         } catch (err) {
           this.port.postMessage({ type: "error", message: String(err && err.message || err) });
