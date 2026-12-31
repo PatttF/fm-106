@@ -1037,8 +1037,25 @@ static void fm106_param_set(fm106_engine_t *e, uint8_t idx, uint8_t v)
  * knob edit. */
 static void fm106_param_snapshot(fm106_engine_t *e)
 {
-    for (uint8_t i = 0; i < FM106_NPARAM; i++)
-        e->seq.plock_cache[i] = fm106_param_get(e, i);
+    for (uint8_t i = 0; i < FM106_NPARAM; i++) {
+        uint8_t v = fm106_param_get(e, i);
+        e->seq.plock_cache[i] = v;
+        e->seq.plock_base[i]  = v;
+    }
+    e->seq.plock_dirty_mask = 0;
+}
+
+static void fm106_plock_restore_all(fm106_engine_t *e)
+{
+    uint64_t mask = e->seq.plock_dirty_mask;
+    if (!mask) return;
+    for (uint8_t p = 0; p < FM106_NPARAM; p++) {
+        if (mask & (1ULL << p)) {
+            fm106_param_set(e, p, e->seq.plock_base[p]);
+            e->seq.plock_cache[p] = e->seq.plock_base[p];
+        }
+    }
+    e->seq.plock_dirty_mask = 0;
 }
 
 /* Advance the step sequencer across one audio block of n frames. Lock-free,
@@ -1076,8 +1093,13 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
         s->seq_rch = 0;
         s->seq_rch_n = 0;
         s->seq_rch_timer = 0;
+        fm106_plock_restore_all(e);
         return;
     }
+
+    uint32_t period = fm106_seq_div_samples(s, s->sdiv);
+    uint32_t len = s->slen ? (uint32_t)s->slen : 1u;
+    uint32_t cur_step_pre = fm106_seq_step_samples(s, period, s->seq_idx);
 
     /* gate countdown (independent of ratchet retriggers) — counted in
      * the same units as nadv (samples internal, MIDI beat-units slaved) */
@@ -1095,62 +1117,132 @@ static void fm106_seq_advance(fm106_engine_t *e, uint32_t n)
     }
     if (s->seq_rch && !s->seq_hold && s->seq_rch_period) {
         if (s->seq_rch_timer <= nadv) {
-            uint32_t over = nadv - s->seq_rch_timer;
-            /* Release any still-sounding notes before retriggering */
-            for (uint8_t i = 0; i < s->seq_n; i++) {
-                fm106_note_off(e, s->seq_notes[i]);
-                fm106_seq_msg_push(s, 0, s->seq_notes[i], 0);
+            if (s->seq_pos + s->seq_rch_timer >= cur_step_pre) {
+                /* Would coincide with step boundary: skip phantom hit */
+                s->seq_rch = 0;
+                s->seq_rch_timer = 0;
+            } else {
+                uint32_t over = nadv - s->seq_rch_timer;
+                /* Release any still-sounding notes before retriggering */
+                for (uint8_t i = 0; i < s->seq_n; i++) {
+                    fm106_note_off(e, s->seq_notes[i]);
+                    fm106_seq_msg_push(s, 0, s->seq_notes[i], 0);
+                }
+                s->seq_n = 0;
+                fm106_step_t *st = &s->step[s->seq_idx % len];
+                uint32_t sub = s->seq_rch_period;
+                uint32_t sub_gate = st->acc
+                    ? (sub * (uint32_t)st->acc / 255u)
+                    : (sub * (uint32_t)s->sgate / 128u);
+                uint32_t max_gate = (sub >= 8u) ? ((sub * 7u) >> 3) : (sub > 1u ? sub - 1u : 1u);
+                if (sub_gate > max_gate) sub_gate = max_gate;
+                if (!sub_gate) sub_gate = 1u;
+                uint8_t m = st->n > 4u ? 4u : st->n;
+                uint8_t is_acc = (uint8_t)(st->flags & FM106_SF_ACCENT);
+                for (uint8_t i = 0; i < m; i++) {
+                    uint8_t rn = fm106_seq_apply_transpose(st->note[i], s->transpose);
+                    fm106_seq_note_on(e, rn, s->seq_rch_vel, is_acc);
+                    fm106_seq_msg_push(s, 1, rn, s->seq_rch_vel); /* MIDI-out */
+                    if (s->seq_n < 4u) s->seq_notes[s->seq_n++] = rn;
+                }
+                s->seq_off = (sub_gate > over) ? (sub_gate - over) : 1u;
+                s->seq_rch--;
+                s->seq_rch_timer = (sub > over) ? (sub - over) : 1u;
             }
-            s->seq_n = 0;
-            uint32_t len_r = s->slen ? (uint32_t)s->slen : 1u;
-            fm106_step_t *st = &s->step[s->seq_idx % len_r];
-            uint32_t sub = s->seq_rch_period;
-            uint32_t sub_gate = st->acc
-                ? (sub * (uint32_t)st->acc / 255u)
-                : (sub * (uint32_t)s->sgate / 128u);
-            uint32_t max_gate = (sub >= 8u) ? ((sub * 7u) >> 3) : (sub > 1u ? sub - 1u : 1u);
-            if (sub_gate > max_gate) sub_gate = max_gate;
-            if (!sub_gate) sub_gate = 1u;
-            uint8_t m = st->n > 4u ? 4u : st->n;
-            uint8_t is_acc = (uint8_t)(st->flags & FM106_SF_ACCENT);
-            for (uint8_t i = 0; i < m; i++) {
-                fm106_seq_note_on(e, st->note[i], s->seq_rch_vel, is_acc);
-                fm106_seq_msg_push(s, 1, st->note[i], s->seq_rch_vel); /* MIDI-out */
-                if (s->seq_n < 4u) s->seq_notes[s->seq_n++] = st->note[i];
-            }
-            s->seq_off = (sub_gate > over) ? (sub_gate - over) : 1u;
-            s->seq_rch--;
-            s->seq_rch_timer = (sub > over) ? (sub - over) : 1u;
         } else {
             s->seq_rch_timer -= nadv;
         }
     }
 
-    uint32_t period = fm106_seq_div_samples(s, s->sdiv);
-    uint32_t len = s->slen ? (uint32_t)s->slen : 1u;
     s->seq_pos += nadv;
     for (;;) {
         uint32_t cur = fm106_seq_step_samples(s, period, s->seq_idx);
         if (s->seq_pos < cur && s->seq_pos != 0x7FFFFFFFu + nadv) break;
         uint8_t starting = s->seq_pos >= 0x7FFFFFFFu;
         s->seq_pos = starting ? 0u : s->seq_pos - cur;
-        s->seq_idx = (uint16_t)((s->seq_idx + 1u) % len);
 
-        /* p-locks: apply this step's locks (also on rest/empty steps), and
-         * refresh the cache so the record diff doesn't see the apply as a
-         * fresh edit */
+        if (starting) {
+            if (s->sdir == FM106_SDIR_REV) {
+                s->seq_idx = (uint16_t)(len - 1u);
+            } else if (s->sdir == FM106_SDIR_RAND) {
+                s->seq_idx = (uint16_t)(fm106_seq_rand(s) % len);
+            } else {
+                s->seq_idx = 0u;
+                s->seq_ping_dir = 0u;
+            }
+        } else if (s->sdir == FM106_SDIR_REV) {
+            s->seq_idx = (uint16_t)((s->seq_idx + len - 1u) % len);
+        } else if (s->sdir == FM106_SDIR_PING) {
+            if (len <= 1u) {
+                s->seq_idx = 0u;
+            } else if (!s->seq_ping_dir) {
+                if ((uint32_t)s->seq_idx + 1u < len) {
+                    s->seq_idx++;
+                } else {
+                    s->seq_ping_dir = 1u;
+                    s->seq_idx = (uint16_t)(len - 2u);
+                }
+            } else {
+                if (s->seq_idx > 0u) {
+                    s->seq_idx--;
+                } else {
+                    s->seq_ping_dir = 0u;
+                    s->seq_idx = 1u;
+                }
+            }
+        } else if (s->sdir == FM106_SDIR_RAND) {
+            s->seq_idx = (uint16_t)(fm106_seq_rand(s) % len);
+        } else {
+            s->seq_idx = (uint16_t)((s->seq_idx + 1u) % len);
+        }
+
+        /* p-locks: apply this step's locks (also on rest/empty steps), capture
+         * pre-lock base values on first override, and restore unlocked params
+         * from the previous step (Elektron-style per-step restoration). */
+        uint64_t step_mask = 0;
         for (uint16_t li = 0; li < s->nplock; li++) {
             if (s->plock[li].step == s->seq_idx) {
-                fm106_param_set(e, s->plock[li].param, s->plock[li].value);
-                s->plock_cache[s->plock[li].param] = s->plock[li].value;
+                uint8_t p = s->plock[li].param;
+                if (p >= FM106_NPARAM) continue;
+                uint64_t bit = 1ULL << p;
+                if (!(s->plock_dirty_mask & bit)) {
+                    s->plock_base[p] = fm106_param_get(e, p);
+                }
+                fm106_param_set(e, p, s->plock[li].value);
+                s->plock_cache[p] = s->plock[li].value;
+                step_mask |= bit;
             }
         }
+        uint64_t restore = s->plock_dirty_mask & ~step_mask;
+        if (restore) {
+            for (uint8_t p = 0; p < FM106_NPARAM; p++) {
+                if (restore & (1ULL << p)) {
+                    fm106_param_set(e, p, s->plock_base[p]);
+                    s->plock_cache[p] = s->plock_base[p];
+                }
+            }
+        }
+        s->plock_dirty_mask = step_mask;
 
         fm106_step_t *st = &s->step[s->seq_idx];
         uint8_t note[4], vel[4]; uint32_t gate = 0;
         int m = fm106_seq_plan(s, s->seq_idx, note, vel, &gate);
         uint8_t slide_in = s->seq_hold && s->seq_n;
-        uint8_t next_tie = s->step[(s->seq_idx + 1u) % len].time == FM106_ST_TIE;
+        uint8_t next_tie = 0u;
+        if (s->sdir == FM106_SDIR_REV) {
+            next_tie = s->step[(s->seq_idx + len - 1u) % len].time == FM106_ST_TIE;
+        } else if (s->sdir == FM106_SDIR_PING) {
+            uint16_t nidx = 0u;
+            if (len > 1u) {
+                if (!s->seq_ping_dir) nidx = ((uint32_t)s->seq_idx + 1u < len) ? (uint16_t)(s->seq_idx + 1u) : (uint16_t)(len - 2u);
+                else                  nidx = (s->seq_idx > 0u) ? (uint16_t)(s->seq_idx - 1u) : 1u;
+            }
+            next_tie = s->step[nidx].time == FM106_ST_TIE;
+        } else if (s->sdir == FM106_SDIR_RAND) {
+            next_tie = 0u;
+        } else {
+            next_tie = s->step[(s->seq_idx + 1u) % len].time == FM106_ST_TIE;
+        }
 
         if (m == -2) { /* TIE: extend gate, keep sounding */
             s->seq_off = gate;

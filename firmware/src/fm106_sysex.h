@@ -118,7 +118,8 @@ static int fm106_user_presets_save_flash(void)
 
 /* ---- Persistent 128-Step Sequencer Pattern in SPI Flash (0x0009C000, 4 KiB) ----
  * Reuses g_presets_flash_buf (~10.5 KiB) as staging buffer for 0 bytes extra SRAM. */
-#define FM106_SEQ_FLASH_MAGIC 0x53363031u /* "106S" */
+#define FM106_SEQ_FLASH_MAGIC  0x53363031u /* "106S" (v1) */
+#define FM106_SEQ_FLASH_MAGIC2 0x53363032u /* "206S" (v2: adds sdir, transpose) */
 
 typedef struct {
     uint32_t magic;
@@ -131,6 +132,22 @@ typedef struct {
     uint8_t  swing;
     fm106_step_t  step[FM106_NSTEP];
     fm106_plock_t plock[FM106_PLOCK_SLOTS];
+} fm106_seq_flash_v1_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t crc;
+    uint16_t slen;
+    uint16_t nplock;
+    uint8_t  bpm;
+    uint8_t  sdiv;
+    uint8_t  sgate;
+    uint8_t  swing;
+    fm106_step_t  step[FM106_NSTEP];
+    fm106_plock_t plock[FM106_PLOCK_SLOTS];
+    uint8_t  sdir;
+    int8_t   transpose;
+    uint8_t  pad[2];
 } fm106_seq_flash_t;
 
 typedef char fm106_seq_flash_fit_check[(sizeof(fm106_seq_flash_t) <= 0x1000u &&
@@ -139,20 +156,26 @@ typedef char fm106_seq_flash_fit_check[(sizeof(fm106_seq_flash_t) <= 0x1000u &&
 static int fm106_seq_load_flash(fm106_seq_t *s)
 {
     fm106_seq_flash_t *img = (fm106_seq_flash_t *)g_presets_flash_buf;
-    if (seq_flash_read(img, 8u) != 0 || img->magic != FM106_SEQ_FLASH_MAGIC)
+    if (seq_flash_read(img, 8u) != 0)
         return -1;
-    if (seq_flash_read(img, sizeof(fm106_seq_flash_t)) != 0)
+    uint8_t is_v2 = (img->magic == FM106_SEQ_FLASH_MAGIC2);
+    if (!is_v2 && img->magic != FM106_SEQ_FLASH_MAGIC)
         return -1;
-    uint32_t crc = fm106_crc32((const uint8_t *)img + 8u, (uint32_t)(sizeof(fm106_seq_flash_t) - 8u));
+    uint32_t rsize = is_v2 ? (uint32_t)sizeof(fm106_seq_flash_t) : (uint32_t)sizeof(fm106_seq_flash_v1_t);
+    if (seq_flash_read(img, rsize) != 0)
+        return -1;
+    uint32_t crc = fm106_crc32((const uint8_t *)img + 8u, rsize - 8u);
     if (crc != img->crc)
         return -1;
 
     fm1_irq_off();
     s->slen   = (img->slen < 1u) ? 16u : (img->slen > FM106_NSTEP ? FM106_NSTEP : img->slen);
     s->bpm    = (img->bpm < 40u) ? 120u : (img->bpm > 240u ? 240u : img->bpm);
-    s->sdiv   = (img->sdiv > 9u) ? 3u : img->sdiv;
+    s->sdiv   = (img->sdiv > 9u) ? 2u : img->sdiv;
     s->sgate  = (img->sgate < 1u) ? 128u : (img->sgate > 128u ? 128u : img->sgate);
     s->swing  = (img->swing > 100u) ? 0u : img->swing;
+    s->sdir   = is_v2 ? (img->sdir < FM106_SDIR_COUNT ? img->sdir : FM106_SDIR_FWD) : FM106_SDIR_FWD;
+    s->transpose = is_v2 ? (img->transpose < -24 ? -24 : (img->transpose > 24 ? 24 : img->transpose)) : 0;
     memcpy(s->step, img->step, sizeof(s->step));
     uint16_t np = img->nplock > FM106_PLOCK_SLOTS ? FM106_PLOCK_SLOTS : img->nplock;
     uint16_t w = 0;
@@ -173,13 +196,15 @@ static int fm106_seq_save_flash(const fm106_seq_t *s)
 #endif
     fm106_seq_flash_t *img = (fm106_seq_flash_t *)g_presets_flash_buf;
     memset(img, 0, sizeof(fm106_seq_flash_t));
-    img->magic  = FM106_SEQ_FLASH_MAGIC;
-    img->slen   = s->slen ? s->slen : 16u;
-    img->nplock = s->nplock > FM106_PLOCK_SLOTS ? FM106_PLOCK_SLOTS : s->nplock;
-    img->bpm    = s->bpm;
-    img->sdiv   = s->sdiv;
-    img->sgate  = s->sgate;
-    img->swing  = s->swing;
+    img->magic     = FM106_SEQ_FLASH_MAGIC2;
+    img->slen      = s->slen ? s->slen : 16u;
+    img->nplock    = s->nplock > FM106_PLOCK_SLOTS ? FM106_PLOCK_SLOTS : s->nplock;
+    img->bpm       = s->bpm;
+    img->sdiv      = s->sdiv;
+    img->sgate     = s->sgate;
+    img->swing     = s->swing;
+    img->sdir      = s->sdir < FM106_SDIR_COUNT ? s->sdir : FM106_SDIR_FWD;
+    img->transpose = s->transpose < -24 ? -24 : (s->transpose > 24 ? 24 : s->transpose);
     memcpy(img->step, s->step, sizeof(img->step));
     if (img->nplock > 0u) {
         memcpy(img->plock, s->plock, (uint32_t)img->nplock * sizeof(fm106_plock_t));

@@ -310,11 +310,25 @@ static inline void seq_mark_modified(void)
 }
 
 /* SEQ options menu */
-static uint8_t  g_seq_menu_on   = 0;
-static uint8_t  g_seq_menu_sel  = 0;
-static uint32_t t_sel_down     = 0;
-static uint8_t  sel_held_active= 0;
-#define SEQ_MENU_COUNT 8u
+static uint8_t  g_seq_menu_on     = 0;
+static uint8_t  g_seq_menu_sel    = 0;
+static uint8_t  g_seq_menu_scroll = 0;
+static uint32_t t_sel_down        = 0;
+static uint8_t  sel_held_active   = 0;
+#define SEQ_MENU_COUNT 11u
+#define SEQ_MENU_VIS   8u
+
+static void seq_menu_sync_scroll(void)
+{
+    if (g_seq_menu_sel < g_seq_menu_scroll) {
+        g_seq_menu_scroll = g_seq_menu_sel;
+    } else if (g_seq_menu_sel >= g_seq_menu_scroll + SEQ_MENU_VIS) {
+        g_seq_menu_scroll = (uint8_t)(g_seq_menu_sel - SEQ_MENU_VIS + 1u);
+    }
+    if (g_seq_menu_scroll + SEQ_MENU_VIS > SEQ_MENU_COUNT) {
+        g_seq_menu_scroll = (uint8_t)(SEQ_MENU_COUNT - SEQ_MENU_VIS);
+    }
+}
 
 /* note options menu (short-press EDIT on the roll) */
 static uint8_t  g_note_menu_on  = 0;
@@ -367,7 +381,19 @@ static void seq_note_name(uint8_t pitch, char *buf)
 static uint16_t seq_ph_idx(const fm106_seq_t *s)
 {
     uint16_t len = s->slen ? s->slen : 1u;
-    return (s->seq_pos >= 0x7FFFFFFFu) ? 0u : (uint16_t)(s->seq_idx % len);
+    if (s->seq_pos >= 0x7FFFFFFFu) {
+        return (s->sdir == FM106_SDIR_REV) ? (uint16_t)(len - 1u) : 0u;
+    }
+    return (uint16_t)(s->seq_idx % len);
+}
+
+static void seq_clamp_view(void)
+{
+    uint16_t len = g_synth.seq.slen ? g_synth.seq.slen : 1u;
+    if (g_seq_cursor >= len) g_seq_cursor = (uint16_t)(len - 1u);
+    int32_t max_vs = (int32_t)len - 16;
+    if (max_vs < 0) max_vs = 0;
+    if ((int32_t)g_seq_view_step > max_vs) g_seq_view_step = (uint16_t)max_vs;
 }
 
 static uint16_t seq_ui_edit_idx(void)
@@ -626,6 +652,7 @@ static void seq_transport_cmd(uint8_t cmd, int send_midi_out)
             s->seq_rch_n = 0;
             s->seq_rch_timer = 0;
             s->playing = 0;
+            fm106_plock_restore_all(&g_synth);
             s->msg_tail = s->msg_head;  /* drop queued seq MIDI events */
             fm1_irq_on();
             seq_clear_holds();
@@ -633,16 +660,19 @@ static void seq_transport_cmd(uint8_t cmd, int send_midi_out)
             for (uint8_t i = 0; i < nflush; i++) midi_send(0x80u | och, flushed[i], 0u);
             if (send_midi_out) {
                 seq_clock_out(0xFCu);
-                uint8_t tr_cc = set.cc_map[43];
+                uint8_t tr_cc = set.cc_map[48];
                 if (tr_cc < 128u) panel_send_cc(0xB0u | och, tr_cc, 0u);
             }
         }
     } else if (cmd == 2u) {         /* continue: resume in place */
         if (!was) {
+            fm1_irq_off();
+            fm106_param_snapshot(&g_synth);
             s->playing = 1;
+            fm1_irq_on();
             if (send_midi_out) {
                 seq_clock_out(0xFBu);
-                uint8_t tr_cc = set.cc_map[43];
+                uint8_t tr_cc = set.cc_map[48];
                 if (tr_cc < 128u) panel_send_cc(0xB0u | ((g_synth.midi_out_ch - 1u) & 0x0Fu), tr_cc, 1u);
             }
         }
@@ -663,7 +693,7 @@ static void seq_transport_cmd(uint8_t cmd, int send_midi_out)
         for (uint8_t i = 0; i < nflush; i++) midi_send(0x80u | och, flushed[i], 0u);
         if (send_midi_out) {
             seq_clock_out(0xFAu);
-            uint8_t tr_cc = set.cc_map[43];
+            uint8_t tr_cc = set.cc_map[48];
             if (tr_cc < 128u) panel_send_cc(0xB0u | och, tr_cc, 1u);
         }
     }
@@ -730,6 +760,9 @@ static void seq_sync_apply(void)
         s->mc_pos = s->mc_rendered = 0;
         s->mc_have_pulse = s->mc_tempo_valid = 0;
         s->mc_interval_time = 0;
+        s->mc_elapsed_ms = 0;
+        s->mc_elapsed_frac = 0;
+        s->mc_seen_last = s->mc_seen;
     }
 }
 
@@ -906,7 +939,7 @@ static void fm106_apply_cc(uint8_t entry, uint8_t d2)
     case 45:
         fm1_irq_off();
         g_synth.seq.slen = (uint16_t)((uint32_t)d2 + 1u);
-        if (g_seq_cursor >= g_synth.seq.slen) g_seq_cursor = (uint16_t)(g_synth.seq.slen - 1u);
+        seq_clamp_view();
         fm1_irq_on();
         seq_mark_modified();
         break;
@@ -948,7 +981,7 @@ static void plock_scan(int send_cc_out)
 
     for (uint8_t i = 0; i < FM106_NPARAM; i++) {
         uint8_t v = fm106_param_get(&g_synth, i);
-        if (!primed) { s->plock_cache[i] = v; continue; } /* boot: prime silently, no CC dump */
+        if (!primed) { s->plock_cache[i] = v; s->plock_base[i] = v; continue; } /* boot: prime silently, no CC dump */
         if (v == s->plock_cache[i]) continue;
         s->plock_cache[i] = v;
         if (send_cc_out && g_param_cc[i] != 0xFFu) {
@@ -965,9 +998,15 @@ static void plock_scan(int send_cc_out)
             uint16_t idx = (uint16_t)(seq_ph_idx(s) % (s->slen ? s->slen : 1u)); /* fresh per lock */
             fm1_irq_off();
             fm106_plock_set(s, idx, i, v);
+            s->plock_dirty_mask |= (1ULL << i);
             fm1_irq_on();
             seq_mark_modified();
             g_dirty_screen = 1;
+        } else {
+            fm1_irq_off();
+            s->plock_base[i] = v;
+            s->plock_dirty_mask &= ~(1ULL << i);
+            fm1_irq_on();
         }
     }
     /* seq track params -> CC out (scaled to match CC in) */
@@ -979,7 +1018,7 @@ static void plock_scan(int send_cc_out)
     now[4] = s->swing;                                                         /* 106 swing */
     for (uint8_t j = 0; j < 5u; j++) {
         if (now[j] != seq_cache[j]) {
-            uint8_t s_cc = set.cc_map[38u + j];
+            uint8_t s_cc = set.cc_map[43u + j];
             if (primed && send_cc_out && s_cc < 128u) panel_send_cc(ch, s_cc, now[j]);
             seq_cache[j] = now[j];
         }
@@ -1127,18 +1166,33 @@ static void seq_ui_adjust_vel(int32_t d)
     for (uint8_t i = 0; i < st->n; i++) if (st->note[i] == g_seq_row) { idx = (int8_t)i; break; }
     if (idx < 0) {           /* empty cell: fill it */
         if (st->n >= 4u) { fm1_irq_on(); return; }
+        if (st->time == FM106_ST_TIE) {
+            uint16_t eidx = seq_ui_edit_idx();
+            for (uint8_t i = 0; i < st->n; i++) {
+                seq_remove_associated_ties(eidx, st->note[i]);
+            }
+            st->time = FM106_ST_NOTE;
+        }
         idx = (int8_t)st->n;
         st->note[st->n++] = g_seq_row;
         st->time = FM106_ST_NOTE;
         st->vel = (uint8_t)(d > 0 ? 64 : 96);
         g_seq_last_pitch = g_seq_row;
     }
-    int32_t v = (int32_t)st->vel + d * 4;
+    int32_t base_v = st->vel ? (int32_t)st->vel : 96;
+    int32_t v = base_v + d * 4;
     if (v <= 0) {           /* velocity 0: the note leaves the step */
         for (uint8_t j = (uint8_t)idx; j + 1 < st->n; j++) st->note[j] = st->note[j + 1];
         st->n--;
         seq_remove_associated_ties(seq_ui_edit_idx(), g_seq_row);
-        if (!st->n) { st->time = FM106_ST_NOTE; st->flags = 0; st->acc = 0; st->vel = 0; }
+        if (!st->n) {
+            st->time = FM106_ST_NOTE;
+            st->flags = 0;
+            st->acc = 0;
+            st->vel = 0;
+            st->probability = 0;
+            st->ratchet = 0;
+        }
         seq_mark_modified();
         fm1_irq_on();
         return;
@@ -1168,10 +1222,12 @@ static void seq_ui_note_adjust(int32_t d)
     uint16_t eidx = seq_ui_edit_idx();
     fm106_step_t *st = &s->step[eidx];
     switch (g_note_menu_sel) {
-    case 0: /* RATCHET 1..8 */
-        if (d > 0) { if (st->ratchet < 8u) st->ratchet++; }
-        else       { if (st->ratchet > 0u) st->ratchet--; }
+    case 0: { /* RATCHET 1..8 (0 and 1 both mean off/1) */
+        uint8_t cur_r = st->ratchet < 2u ? 1u : st->ratchet;
+        if (d > 0) { if (cur_r < 8u) st->ratchet = (uint8_t)(cur_r + 1u); }
+        else       { st->ratchet = (cur_r <= 2u) ? 0u : (uint8_t)(cur_r - 1u); }
         break;
+    }
     case 1: /* TIE (copy preceding notes if empty so tie bar renders visibly) */
         if (st->time == FM106_ST_TIE) {
             st->time = FM106_ST_NOTE;
@@ -1381,6 +1437,7 @@ static void seq_note_release(uint8_t pitch)
                 if (ties >= len) ties = (uint32_t)(len - 1u);
                 fm106_step_t *orig = &s->step[idx];
                 orig->acc = 255u;
+                uint32_t placed = 0u;
                 for (uint32_t k = 1u; k <= ties; k++) {
                     fm106_step_t *st = &s->step[(idx + (uint16_t)k) % len];
                     if (st->n && st->time != FM106_ST_TIE) break; /* occupied note: don't clobber */
@@ -1388,8 +1445,9 @@ static void seq_note_release(uint8_t pitch)
                     st->acc  = 255u;
                     st->n    = orig->n > 4u ? 4u : orig->n;
                     for (uint8_t ni = 0; ni < st->n; ni++) st->note[ni] = orig->note[ni];
+                    placed = k;
                 }
-                if (rem && ties > 0u && ties < len) {
+                if (rem && placed == ties && ties > 0u && ties < len) {
                     fm106_step_t *st = &s->step[(idx + (uint16_t)ties) % len];
                     if (st->time == FM106_ST_TIE) {
                         uint8_t acc = (uint8_t)((rem * 255u) / period_ms);
@@ -1830,12 +1888,12 @@ static void fmt_u32_compact(uint32_t v, char *out)
     }
 }
 
-/* ---- SEQ options menu (long-press EDIT) ---- */
+/* ---- SEQ options menu (scrollable, 8 visible rows) ---- */
 static void seq_ui_menu_adjust(int32_t d)
 {
     if (!d) return;
     fm106_seq_t *s = &g_synth.seq;
-    if (g_seq_menu_sel == 7u) { /* CLR ALL */
+    if (g_seq_menu_sel == 10u) { /* CLR ALL */
         if (d > 0) {
             seq_ui_clear_all();
             g_seq_menu_on = 0u;
@@ -1849,7 +1907,7 @@ static void seq_ui_menu_adjust(int32_t d)
         if (nl < 1) nl = 1;
         if (nl > (int32_t)FM106_NSTEP) nl = (int32_t)FM106_NSTEP;
         s->slen = (uint16_t)nl;
-        if (g_seq_cursor >= s->slen) g_seq_cursor = (uint16_t)(s->slen - 1u);
+        seq_clamp_view();
         seq_mark_modified();
         break;
     }
@@ -1882,12 +1940,34 @@ static void seq_ui_menu_adjust(int32_t d)
         seq_mark_modified();
         break;
     }
-    case 5: /* REC arm */
+    case 5: { /* DIR: FWD / REV / PING / RAND */
+        int32_t nd = (int32_t)s->sdir + (d > 0 ? 1 : -1);
+        while (nd < 0) nd += (int32_t)FM106_SDIR_COUNT;
+        while (nd >= (int32_t)FM106_SDIR_COUNT) nd -= (int32_t)FM106_SDIR_COUNT;
+        s->sdir = (uint8_t)nd;
+        s->seq_ping_dir = 0;
+        seq_mark_modified();
+        break;
+    }
+    case 6: { /* TRANSPOSE: -24..+24 semitones */
+        int32_t nt = (int32_t)s->transpose + d;
+        if (nt < -24) nt = -24;
+        if (nt > 24) nt = 24;
+        s->transpose = (int8_t)nt;
+        seq_mark_modified();
+        break;
+    }
+    case 7: /* SHIFT: rotate pattern steps & p-locks left/right */
+        fm106_seq_rotate(s, d > 0 ? 1 : -1);
+        seq_mark_modified();
+        fm106_set_banner(d > 0 ? "SHIFT >" : "SHIFT <", "");
+        break;
+    case 8: /* REC arm */
         g_seq_rec_arm = (d > 0) ? 1u : 0u;
         if (!g_seq_rec_arm) { count_in_cancel(); seq_clear_holds(); }
         g_seq_dirty = 1;
         break;
-    case 6: /* DUP BARS (16->32->64->128, copying steps + p-locks) */
+    case 9: /* DUP BARS (16->32->64->128, copying steps + p-locks) */
         if (d > 0) {
             uint16_t nl = fm106_seq_duplicate(s);
             if (nl > 0u) {
@@ -1925,14 +2005,28 @@ static void seq_menu_value(uint32_t i, char *val)
     case 4:                                     /* SWING */
         fmt_u32_compact(s->swing, val);
         break;
-    case 5: {                                   /* REC */
+    case 5: {                                   /* DIR */
+        static const char *const dirs[FM106_SDIR_COUNT] = {"FWD", "REV", "PING", "RAND"};
+        str_cpy(val, dirs[s->sdir < FM106_SDIR_COUNT ? s->sdir : 0u], 8);
+        break;
+    }
+    case 6: {                                   /* TRANSPOSE */
+        int32_t tr = s->transpose;
+        val[0] = (tr < 0) ? '-' : '+';
+        fmt_u32_compact((uint32_t)(tr < 0 ? -tr : tr), val + 1);
+        break;
+    }
+    case 7:                                     /* SHIFT */
+        str_cpy(val, "< / >", 8);
+        break;
+    case 8: {                                   /* REC */
         const char *v = g_seq_rec_arm ? "ON" : "OFF";
         uint32_t j = 0;
         while (v[j]) { val[j] = v[j]; j++; }
         val[j] = '\0';
         break;
     }
-    case 6: {                                   /* DUP BARS */
+    case 9: {                                   /* DUP BARS */
         uint32_t cur = s->slen ? s->slen : 16u;
         if (cur >= FM106_NSTEP) {
             str_cpy(val, "MAX", 8);
@@ -2010,23 +2104,31 @@ static void draw_seq_header(void)
 static void draw_seq_menu(void)
 {
     static const char *const opts[SEQ_MENU_COUNT] = {
-        "STEPS", "BPM", "DIV", "GATE", "SWING", "REC", "DUP BARS", "CLR ALL"
+        "STEPS", "BPM", "DIV", "GATE", "SWING", "DIR", "TRANSPOSE", "SHIFT", "REC", "DUP BARS", "CLR ALL"
     };
 
     draw_seq_header();
     cv_begin(240, 96, C_BG);
     cv_text_plate(0, 0, 240, "SEQ OPTIONS", C_ROLAND_AMBER, C_BLACK, 1);
-    for (uint32_t i = 0; i < 4u; i++) {
+    if (g_seq_menu_scroll > 0u) {
+        cv_text(218, 0, &FONT_S, "^", C_STRIPE_CYAN);
+    }
+    if (g_seq_menu_scroll + SEQ_MENU_VIS < SEQ_MENU_COUNT) {
+        cv_text(228, 0, &FONT_S, "v", C_STRIPE_CYAN);
+    }
+    for (uint32_t r = 0; r < 4u; r++) {
+        uint32_t i = g_seq_menu_scroll + r;
         char val[8];
         seq_menu_value(i, val);
-        menu_row_draw(10, 20u + i * 18u, i == g_seq_menu_sel, opts[i], val);
+        menu_row_draw(10, 20u + r * 18u, i == g_seq_menu_sel, opts[i], val);
     }
     cv_blit(0, 22);
     cv_begin(240, 72, C_BG);
-    for (uint32_t i = 4u; i < SEQ_MENU_COUNT; i++) {
+    for (uint32_t r = 0; r < 4u; r++) {
+        uint32_t i = g_seq_menu_scroll + 4u + r;
         char val[8];
         seq_menu_value(i, val);
-        menu_row_draw(10, (i - 4u) * 18u, i == g_seq_menu_sel, opts[i], val);
+        menu_row_draw(10, r * 18u, i == g_seq_menu_sel, opts[i], val);
     }
     cv_blit(0, 118);
 
@@ -2136,7 +2238,7 @@ static void draw_seq_fader_guide(void)
     val[0] = (int32_t)cur + 1;                      max[0] = (int32_t)len;
     val[1] = (int32_t)g_seq_row;                    max[1] = 127;
     val[2] = st->acc ? (int32_t)st->acc : (int32_t)seq_sgate_to_acc(s->sgate);           max[2] = 255;
-    val[3] = (int32_t)st->vel;                      max[3] = 127;
+    val[3] = st->vel ? (int32_t)st->vel : (st->n ? 96 : 0);                               max[3] = 127;
 
     cv_begin(240, 50, C_BG);
     for (int i = 0; i < 4; i++) {
@@ -2212,9 +2314,26 @@ static void draw_seq_roll_band(uint8_t row_lo, uint8_t row_hi, uint32_t y, int32
             if (has) {
                 if (st->time == FM106_ST_TIE) {
                     cv_rect(x, yb + SEQ_ROW_H / 2 - 2, SEQ_STEP_W - 1, 4, C_STRIPE_CYAN);
+                } else if (st->probability > 100u) {
+                    /* Muted step: dimmed outline */
+                    cv_rect(x + 1, yb + 1, SEQ_STEP_W - 2, 1, C_TEXT_DIM);
+                    cv_rect(x + 1, yb + SEQ_ROW_H - 2, SEQ_STEP_W - 2, 1, C_TEXT_DIM);
+                    cv_rect(x + 1, yb + 1, 1, SEQ_ROW_H - 2, C_TEXT_DIM);
+                    cv_rect(x + SEQ_STEP_W - 2, yb + 1, 1, SEQ_ROW_H - 2, C_TEXT_DIM);
                 } else {
                     uint16_t bc = (st->flags & FM106_SF_ACCENT) ? C_TEXT_WHITE : C_ROLAND_AMBER;
                     cv_rect(x + 1, yb + 1, SEQ_STEP_W - 2, SEQ_ROW_H - 2, bc);
+                    if (st->probability >= 1u && st->probability < 100u) {
+                        /* Probability cutout pip */
+                        cv_rect(x + 5, yb + 4, 2, 2, C_BG);
+                    }
+                    if (st->ratchet > 1u) {
+                        /* Ratchet subdivision ticks */
+                        cv_rect(x + 4, yb + 2, 1, SEQ_ROW_H - 4, C_BG);
+                        if (st->ratchet >= 3u) {
+                            cv_rect(x + 7, yb + 2, 1, SEQ_ROW_H - 4, C_BG);
+                        }
+                    }
                     if (st->flags & FM106_SF_SLIDE) {
                         cv_rect(x + SEQ_STEP_W - 3, yb + 2, 2, SEQ_ROW_H - 4, C_STRIPE_CYAN);
                     }
@@ -3346,7 +3465,7 @@ static void fm106_app_init(void)
     seq_sync_apply();
     fm106_load_user_preset(&g_synth, set.patch);
     fm106_seq_load_flash(&g_synth.seq);
-    if (g_seq_cursor >= g_synth.seq.slen) g_seq_cursor = 0;
+    seq_clamp_view();
     fm106_param_snapshot(&g_synth);
 
     draw_splash_screen();
@@ -3609,20 +3728,36 @@ static void fm106_app_frame(void)
                 dirty_screen = 1;
             }
         }
-        /* SEQ page: REC arm; SEL/ENV flags */
+        /* SEQ page: REC arm; SEL/ENV/LFO flags */
         if (g_ui_mode == UI_MODE_NORMAL && g_current_page == PAGE_SEQ) {
             if (b & (1u << BTN_REC)) { g_seq_rec_arm ^= 1u; if (!g_seq_rec_arm) { count_in_cancel(); seq_clear_holds(); } g_seq_dirty = 1; dirty_screen = 1; }
             if (b & (1u << BTN_SEL)) {
-                if (g_seq_menu_on) g_seq_menu_sel = (g_seq_menu_sel + SEQ_MENU_COUNT - 1u) % SEQ_MENU_COUNT;
-                else if (g_note_menu_on) g_note_menu_sel = (g_note_menu_sel + NOTE_MENU_COUNT - 1u) % NOTE_MENU_COUNT;
-                else { t_sel_down = fm1_ms; sel_held_active = 0u; }   /* short press clears on release */
+                if (g_seq_menu_on) {
+                    g_seq_menu_sel = (g_seq_menu_sel + SEQ_MENU_COUNT - 1u) % SEQ_MENU_COUNT;
+                    seq_menu_sync_scroll();
+                } else if (g_note_menu_on) {
+                    g_note_menu_sel = (g_note_menu_sel + NOTE_MENU_COUNT - 1u) % NOTE_MENU_COUNT;
+                } else {
+                    t_sel_down = fm1_ms; sel_held_active = 0u;   /* short press clears on release */
+                }
                 dirty_screen = 1;
             }
             if (b & (1u << BTN_ENV)) {
-                if (g_seq_menu_on) g_seq_menu_sel = (g_seq_menu_sel + 1u) % SEQ_MENU_COUNT;
-                else if (g_note_menu_on) g_note_menu_sel = (g_note_menu_sel + 1u) % NOTE_MENU_COUNT;
-                else seq_ui_toggle_flag(FM106_SF_SLIDE);
+                if (g_seq_menu_on) {
+                    g_seq_menu_sel = (g_seq_menu_sel + 1u) % SEQ_MENU_COUNT;
+                    seq_menu_sync_scroll();
+                } else if (g_note_menu_on) {
+                    g_note_menu_sel = (g_note_menu_sel + 1u) % NOTE_MENU_COUNT;
+                } else {
+                    seq_ui_toggle_flag(FM106_SF_SLIDE);
+                }
                 dirty_screen = 1;
+            }
+            if (b & (1u << BTN_LFO)) {
+                if (!g_seq_menu_on && !g_note_menu_on) {
+                    seq_ui_toggle_flag(FM106_SF_ACCENT);
+                    dirty_screen = 1;
+                }
             }
         }
         if (b & (1u << BTN_EDIT)) {
@@ -3839,6 +3974,7 @@ static void fm106_app_frame(void)
                         g_note_menu_on = 0u;
                         g_seq_menu_on = 1u;
                         g_seq_menu_sel = 0u;
+                        g_seq_menu_scroll = 0u;
                     } else {
                         g_note_menu_on = 0u;
                         g_seq_menu_on = 0u;
@@ -3958,6 +4094,7 @@ static void fm106_app_frame(void)
                 while (nm < 0) nm += SEQ_MENU_COUNT;
                 while (nm >= (int32_t)SEQ_MENU_COUNT) nm -= SEQ_MENU_COUNT;
                 g_seq_menu_sel = (uint8_t)nm;
+                seq_menu_sync_scroll();
                 dirty_screen = 1;
             } else if (g_ui_mode == UI_MODE_NORMAL && g_current_page == PAGE_SEQ && g_note_menu_on) {
                 int32_t nm = (int32_t)g_note_menu_sel + enc_s;
@@ -4662,6 +4799,11 @@ static void fm106_app_frame(void)
          * follow the playhead when the pattern is longer than the window. */
         if ((g_ui_mode == UI_MODE_NORMAL) && (g_current_page == PAGE_SEQ) && !g_seq_menu_on && !g_note_menu_on) {
             fm106_seq_t *sq = &g_synth.seq;
+            static uint8_t prev_seq_bpm = 0;
+            if (sq->bpm != prev_seq_bpm) {
+                prev_seq_bpm = sq->bpm;
+                draw_seq_header();
+            }
             if (sq->playing) {
                 uint16_t ph_idx = seq_ph_idx(sq);
                 if (ph_idx < g_seq_view_step ||

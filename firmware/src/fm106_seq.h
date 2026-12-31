@@ -26,6 +26,11 @@
 #define FM106_ST_REST 2u
 #define FM106_SF_ACCENT 1u
 #define FM106_SF_SLIDE  2u
+#define FM106_SDIR_FWD   0u
+#define FM106_SDIR_REV   1u
+#define FM106_SDIR_PING  2u
+#define FM106_SDIR_RAND  3u
+#define FM106_SDIR_COUNT 4u
 #define FM106_MIDI_BEAT_UNITS 24576u /* 24ppqn * 1024 */
 #define FM106_SWING_MAX 100
 
@@ -67,6 +72,8 @@ typedef struct {
     uint16_t slen;         /* pattern length 1..128 steps */
     uint8_t  sgate;        /* default gate /128 when step.acc == 0 */
     uint8_t  swing;        /* 0..100 global swing */
+    uint8_t  sdir;         /* playback direction: FWD/REV/PING/RAND */
+    int8_t   transpose;    /* global live transpose: -24..+24 semitones */
     fm106_step_t step[FM106_NSTEP];
 
     /* --- parameter locks (pattern data) --- */
@@ -76,12 +83,15 @@ typedef struct {
                                          * record diff and the ISR apply in
                                          * sync (so applied locks aren't
                                          * re-recorded as new changes) */
+    uint8_t  plock_base[FM106_NPARAM];  /* pre-lock base values for restore */
+    uint64_t plock_dirty_mask;          /* bit p = param p currently overridden by a p-lock */
 
     /* --- runtime (engine-owned) --- */
     uint32_t seq_pos;      /* fractional position in current step (samples or MIDI units) */
     uint32_t seq_off;      /* remaining gate frames before note-off */
     uint16_t seq_idx;      /* current step index */
     uint8_t  seq_hold;     /* 1 = slide keeps notes sounding past gate */
+    uint8_t  seq_ping_dir; /* ping-pong direction: 0 = forward, 1 = backward */
     uint8_t  seq_n;        /* sounding sequencer notes */
     uint8_t  seq_notes[4]; /* sounding note list (clean release) */
     uint8_t  seq_rch;      /* ratchet: remaining hits after the first */
@@ -159,6 +169,14 @@ static inline uint32_t fm106_seq_step_samples(fm106_seq_t *s, uint32_t base, uin
     return base + (uint32_t)((idx & 1u) ? -sw : sw);
 }
 
+static inline uint8_t fm106_seq_apply_transpose(uint8_t note, int8_t tr)
+{
+    int32_t p = (int32_t)note + (int32_t)tr;
+    if (p < 0) p = 0;
+    if (p > 127) p = 127;
+    return (uint8_t)p;
+}
+
 /* Compute step `idx`'s notes. Returns note count, fills out_note/out_vel.
  * Handles probability roll / TIE / REST / empty internally by returning -1
  * (caller must release + rest). Gate length returned via *out_gate (frames). */
@@ -178,6 +196,7 @@ static int fm106_seq_plan(fm106_seq_t *s, uint16_t idx,
         return -1; /* failed roll: rest */
     if (st->time == FM106_ST_TIE) {
         uint32_t tie_gate = fm106_step_gate(st) ? gate : (gate + step_len / 2u);
+        if (tie_gate > step_len) tie_gate = step_len;
         *out_gate = tie_gate ? tie_gate : 1u;
         return -2; /* TIE: extend gate only (caller keeps sounding) */
     }
@@ -186,17 +205,23 @@ static int fm106_seq_plan(fm106_seq_t *s, uint16_t idx,
 
     uint8_t vel = (st->flags & FM106_SF_ACCENT) ? 127u : (st->vel ? st->vel : 96u);
     uint8_t m = st->n > 4u ? 4u : st->n;
-    for (uint8_t i = 0; i < m; i++) { out_note[i] = st->note[i]; out_vel[i] = vel; }
+    for (uint8_t i = 0; i < m; i++) {
+        out_note[i] = fm106_seq_apply_transpose(st->note[i], s->transpose);
+        out_vel[i] = vel;
+    }
     *out_gate = gate;
     return (int)m;
 }
 
 static inline void fm106_seq_start(fm106_seq_t *s)
 {
-    s->seq_idx = (uint16_t)(s->slen ? s->slen - 1u : 0u);
-    s->seq_pos = 0x7FFFFFFFu; /* sentinel: step 0 fires on first block */
+    uint16_t len = s->slen ? s->slen : 1u;
+    s->seq_idx = (s->sdir == FM106_SDIR_REV) ? 0u : (uint16_t)(len - 1u);
+    s->seq_pos = 0x7FFFFFFFu; /* sentinel: start step fires on first block */
     s->seq_n = 0; s->seq_hold = 0; s->seq_off = 0;
+    s->seq_ping_dir = 0;
     s->seq_rch = 0; s->seq_rch_n = 0; s->seq_rch_timer = 0; s->seq_rch_period = 0;
+    s->plock_dirty_mask = 0;
     s->msg_tail = s->msg_head; /* drop stale queued MIDI-out events */
     s->playing = 1;
 }
@@ -283,6 +308,31 @@ static inline uint16_t fm106_seq_duplicate(fm106_seq_t *s)
     return new_len;
 }
 
+/* Rotate pattern steps and p-locks within [0, slen). Positive delta shifts
+ * right (step 0 -> 1); negative shifts left. Caller holds irq_off when live. */
+static inline void fm106_seq_rotate(fm106_seq_t *s, int32_t delta)
+{
+    uint16_t len = s->slen ? s->slen : 1u;
+    if (len <= 1u) return;
+    int32_t d = delta % (int32_t)len;
+    if (d < 0) d += (int32_t)len;
+    if (d == 0) return;
+
+    for (int32_t r = 0; r < d; r++) {
+        fm106_step_t tmp = s->step[len - 1u];
+        for (uint16_t i = (uint16_t)(len - 1u); i > 0u; i--) {
+            s->step[i] = s->step[i - 1u];
+        }
+        s->step[0] = tmp;
+    }
+
+    for (uint32_t i = 0; i < s->nplock; i++) {
+        if (s->plock[i].step < len) {
+            s->plock[i].step = (uint16_t)(((int32_t)s->plock[i].step + d) % (int32_t)len);
+        }
+    }
+}
+
 /* ---- MIDI clock slave (Melodee midi_clock.c) ---- */
 static inline void fm106_midi_clock_mode(fm106_seq_t *s, uint8_t mode)
 {
@@ -302,11 +352,15 @@ static void fm106_midi_clock_transport(fm106_seq_t *s, uint8_t status)
         s->mc_pos = s->mc_rendered = 0;
         s->mc_have_pulse = s->mc_tempo_valid = 0;
         s->mc_interval_time = 0;
+        s->mc_elapsed_ms = 0; s->mc_elapsed_frac = 0;
+        s->mc_seen_last = s->mc_seen;
         fm106_seq_start(s);
     } else if (status == 0xFBu) {    /* Continue */
         s->mc_pos = s->mc_rendered;
         s->mc_have_pulse = s->mc_tempo_valid = 0;
         s->mc_interval_time = 0;
+        s->mc_elapsed_ms = 0; s->mc_elapsed_frac = 0;
+        s->mc_seen_last = s->mc_seen;
         s->playing = 1;
     } else if (status == 0xFCu) {    /* Stop */
         s->playing = 0; /* release handled by engine fm106_seq_advance */
@@ -320,8 +374,8 @@ static void fm106_midi_clock_pulse(fm106_seq_t *s, uint32_t time)
     } else if (++s->mc_tempo_n == 6u) {
         uint32_t dt = time - s->mc_tempo_time;
         s->mc_tempo_time = time; s->mc_tempo_n = 0;
-        if (dt >= 62u && dt <= 375u) {                     /* 6 pulses -> beat */
-            s->midi_beat_samples = (uint32_t)((uint64_t)44100u * dt / 1000u); /* dt in ms */
+        if (dt >= 62u && dt <= 375u) {                     /* 6 pulses -> 1/4 beat */
+            s->midi_beat_samples = (uint32_t)((uint64_t)44100u * 4u * dt / 1000u); /* dt in ms */
             uint32_t bpm = (15000u + dt / 2u) / dt;
             s->bpm = (uint8_t)(bpm < 40u ? 40u : bpm > 240u ? 240u : bpm);
         }
@@ -359,6 +413,8 @@ static inline void fm106_seq_init(fm106_seq_t *s)
 {
     for (uint32_t i = 0; i < sizeof(*s); i++) ((uint8_t *)s)[i] = 0;
     s->bpm = 120; s->sdiv = 2; s->slen = 16; s->sgate = 128; s->swing = 0;
+    s->sdir = FM106_SDIR_FWD; s->transpose = 0;
+    s->plock_dirty_mask = 0; s->seq_ping_dir = 0;
     s->rng = (int32_t)0x9E3779B9u;
     s->playing = 0;
 }
